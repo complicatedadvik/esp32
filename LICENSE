@@ -1,0 +1,34 @@
+espgateway - Non-Commercial Source-Available License
+Copyright (c) 2026 Advik Kenjale. All rights not expressly granted are reserved.
+
+1. WHAT YOU MAY DO (free of charge, non-commercial purposes only)
+   a) Use espgateway for personal, educational, hobby and other non-commercial purposes.
+   b) Copy and share it with others.
+   c) Modify it and build derivative works from the code, and share those too, provided:
+      - the credit to Advik Kenjale and this LICENSE stay intact and visible,
+      - modified copies are clearly marked as modified, and
+      - the same non-commercial terms apply to everything you share.
+
+2. WHAT YOU MAY NOT DO without the author's prior written permission
+   a) Use it, or anything derived from it, commercially: selling it, renting it,
+      bundling it in a paid product or service, or using it to earn money.
+   b) Remove, hide or alter the credit, copyright notices or the lines marked [AK-WM].
+   c) Claim authorship, or present this software or anything derived from it as your
+      own original work.
+   d) Sublicense it under different terms.
+
+3. NO WARRANTY
+   The software is provided "as is", without warranty of any kind. Flashing firmware
+   can make a board unusable; you are responsible for what you flash. The author is
+   not liable for any damage or loss arising from its use.
+
+4. THIRD-PARTY PARTS
+   Third-party components keep their own licences (see THIRD_PARTY_NOTICES.md). Nothing
+   here restricts rights you have under those licences (for example the MIT licence of
+   the embedded MicroPython firmware).
+
+5. TERMINATION
+   Breaching these terms ends your rights under section 1 immediately.
+
+6. COMMERCIAL AND OTHER PERMISSIONS
+   Ask the author (Advik Kenjale) via the GitHub profile of this repository.

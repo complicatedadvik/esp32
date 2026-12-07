@@ -1,0 +1,52 @@
+# espgateway
+
+**By Advik Kenjale** · © 2026 Advik Kenjale. Free for **non-commercial** use, sharing and modification, with credit; commercial use needs written permission (see [LICENSE](LICENSE)).
+
+A single-file desktop IDE (Python + Tkinter) for ESP32 boards. Edit, build, upload, monitor and debug from one window.
+
+## Supported
+- **Chips:** ESP32, ESP32-S2, **ESP32-S3** (N16R8 tuned), ESP32-C2, C3, C6, H2, ESP8266
+- **OS:** Windows 10/11, Linux (X11/Wayland), macOS
+- **Languages:** MicroPython (run code on the board instantly) and C++/Arduino via PlatformIO
+
+## Features
+- Editor: tabs, syntax colours, line numbers, find/replace, find in files, auto-indent, auto-pairs, zoom, dark/light theme
+- **MicroPython:** F5 runs the file in the board's RAM, file manager, batched fast upload, sync a folder, deploy `main.py`
+- **PlatformIO:** Build / Upload / Monitor with progress bar, click an error to jump to the line, GitHub clone, ZIP-friendly project detection
+- **Chip box:** pick your chip; *Adapt project* writes a correct `[env:...]` for it. The chip is also auto-detected from `platformio.ini`
+- **Fast flashing:** starts at a high baud rate and automatically retries slower if the cable can't keep up
+- **Error Doctor + Problems panel:** explains common errors in plain words (missing library, wrong boot mode, brown-out, PSRAM mismatch, crash…), decodes crash backtraces, and copies a ready-made prompt for an AI chat
+- One-click MicroPython installer for ESP32-S3 (built in). For other chips the app opens the official download page and pre-fills the right flash offset
+- Auto-selects the likely board port (CH340/CH343/CP210x/native USB)
+
+## Install
+```bash
+pip install -r requirements.txt
+python espgateway.py
+```
+**Linux extra steps**
+```bash
+sudo apt install python3-tk                 # Debian/Ubuntu (Fedora: python3-tkinter, Arch: tk)
+sudo usermod -aG dialout $USER              # Arch/Manjaro: group "uucp"; then log out and in
+```
+If the port is not found: hold **BOOT**, tap **RESET**, release **BOOT**.
+
+## Quick start
+1. Choose port and **Chip**, press **Connect**.
+2. MicroPython: open a `.py` file, press **F5**. C++: *File → Open project folder* (with `platformio.ini`), press **F5** (build + upload + monitor).
+3. Something fails? Open the **Problems** tab → *Explain / Fix*.
+
+## Shortcuts
+F5 run · Shift+F5 stop · F6 deploy main.py · F7 build · F8 upload · F9 build+upload+monitor · F10 sync folder · Ctrl+S save · Ctrl+F / H find / replace · Ctrl+Shift+F find in files · Ctrl+G go to line · Ctrl+/ comment
+
+## Status
+Tested with automated checks and a headless GUI smoke test on Linux (Python 3.12). Not yet verified on real hardware for every chip; please report results to the author.
+
+## Credit & licence
+Author and owner: **Advik Kenjale**.
+- ✅ Free for non-commercial use. You may share it and modify it.
+- ✅ Keep the credit and mark modified copies as modified.
+- ❌ No commercial use or selling without written permission.
+- ❌ Don't remove the credit or claim it as your own original work.
+
+Full terms in `LICENSE`. MicroPython and other third-party parts keep their own licences (`THIRD_PARTY_NOTICES.md`).

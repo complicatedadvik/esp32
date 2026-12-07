@@ -1267,17 +1267,24 @@ class EditorTab(ttk.Frame):
     def highlight(self):
         self._hl = None
         t = self.text
-        src = t.get("1.0", "end-1c")
+        rx = MASTER.get(self.lang)
         for tag in HL_TAGS:
             t.tag_remove(tag, "1.0", "end")
-        rx = MASTER.get(self.lang)
-        if not rx or len(src) > 600000:
+        if not rx:
+            return
+        total = int(t.index("end-1c").split(".")[0])
+        first, last = 1, total
+        if total > 3000:  # large file: only the visible window plus a margin
+            first = max(1, int(t.index("@0,0").split(".")[0]) - 300)
+            last = min(total, int(t.index("@0,%d" % (t.winfo_height() or 800)).split(".")[0]) + 300)
+        src = t.get("%d.0" % first, "%d.0 lineend" % last)
+        if len(src) > 600000:
             return
         starts = [0] + [m.end() for m in re.finditer("\n", src)]
 
         def pos(o):
             i = bisect.bisect_right(starts, o) - 1
-            return "%d.%d" % (i + 1, o - starts[i])
+            return "%d.%d" % (i + first, o - starts[i])
         for m in rx.finditer(src):
             g = m.lastgroup
             if g and m.end() > m.start():
@@ -1294,6 +1301,8 @@ class EditorTab(ttk.Frame):
     def _yscroll(self, a, b):
         self.vsb.set(a, b)
         self.ln.schedule()
+        if int(self.text.index("end-1c").split(".")[0]) > 3000:
+            self.schedule_highlight()
 
     def on_modified(self, e=None):
         if self.text.edit_modified():
@@ -2042,28 +2051,50 @@ class App(tk.Tk):
         lb = tk.Listbox(d, font=self.font)
         results = []
 
-        def search(*_):
-            lb.delete(0, "end")
-            results.clear()
-            q = v.get().lower()
-            if not q:
-                return
+        found = queue.Queue()
+        state = {"id": 0}
+
+        def scan(q, token):
+            n = 0
             for root, dirs, files in os.walk(self.project):
                 dirs[:] = [x for x in dirs if x not in IGNORE]
                 for fn in files:
+                    if state["id"] != token:
+                        return
                     fp = os.path.join(root, fn)
                     try:
                         if os.path.getsize(fp) > 1_000_000 or os.path.splitext(fn)[1].lower() in (".bin", ".elf", ".o", ".a", ".png", ".jpg", ".zip"):
                             continue
                         with open(fp, encoding="utf-8", errors="ignore") as f:
-                            for n, line in enumerate(f, 1):
+                            for ln_no, line in enumerate(f, 1):
                                 if q in line.lower():
-                                    results.append((fp, n))
-                                    lb.insert("end", "%s:%d:  %s" % (os.path.relpath(fp, self.project), n, line.strip()[:120]))
-                                    if len(results) >= 500:
+                                    found.put((fp, ln_no, "%s:%d:  %s" % (os.path.relpath(fp, self.project), ln_no, line.strip()[:120])))
+                                    n += 1
+                                    if n >= 500:
                                         return
                     except OSError:
                         pass
+
+        def poll(token):
+            if state["id"] != token or not d.winfo_exists():
+                return
+            for _ in range(200):
+                try:
+                    fp, ln_no, label = found.get_nowait()
+                except queue.Empty:
+                    break
+                results.append((fp, ln_no))
+                lb.insert("end", label)
+            d.after(80, poll, token)
+
+        def search(*_):
+            lb.delete(0, "end")
+            results.clear()
+            state["id"] += 1
+            q = v.get().lower()
+            if q:
+                threading.Thread(target=scan, args=(q, state["id"]), daemon=True).start()
+                poll(state["id"])
         ttk.Button(top, text="Search", command=search).pack(side="left", padx=4)
         lb.pack(fill="both", expand=True)
         e.bind("<Return>", search)
@@ -2120,15 +2151,34 @@ class App(tk.Tk):
             self.ptime.config(text="")
 
     def pump(self):
+        """Drain the message queue in small slices so the window stays responsive during heavy output."""
+        end = time.perf_counter() + 0.010
+        logs, size = [], 0
+
+        def flush():
+            nonlocal size
+            if logs:
+                text = "".join(logs)
+                logs.clear()
+                size = 0
+                if len(text) > 60000:  # a flood: show only the tail, nobody can read the rest anyway
+                    self.collect(text)
+                    text = "... (%d characters skipped)\n" % (len(text) - 30000) + text[-30000:]
+                    self.console_write(text)
+                else:
+                    self.console_write(text)
+                    self.collect(text)
         try:
-            while True:
+            while time.perf_counter() < end and size < 20000:
                 m = self.q.get_nowait()
+                k = m[0]
+                if k == "log":
+                    logs.append(m[1])
+                    size += len(m[1])
+                    continue
+                flush()
                 try:
-                    k = m[0]
-                    if k == "log":
-                        self.console_write(m[1])
-                        self.collect(m[1])
-                    elif k == "call":
+                    if k == "call":
                         m[1](*m[2])
                     elif k == "tree":
                         self.fill_board_tree(m[1])
@@ -2143,10 +2193,14 @@ class App(tk.Tk):
                     print("UI error:", e, file=sys.stderr)
         except queue.Empty:
             pass
+        try:
+            flush()
+        except Exception as e:
+            print("UI error:", e, file=sys.stderr)
         if self.busy:
-            s = int(time.time() - self.t0)
-            self.ptime.config(text="%d:%02d" % (s // 60, s % 60))
-        self.after(30, self.pump)
+            sec = int(time.time() - self.t0)
+            self.ptime.config(text="%d:%02d" % (sec // 60, sec % 60))
+        self.after(5 if not self.q.empty() else 30, self.pump)
 
     def console_write(self, s):
         s = ANSI.sub("", s).replace("\r", "").replace("\x04", "")
@@ -3138,6 +3192,7 @@ class Problem:
         self.count, self.notes, self.extra = 1, [], {}
 
 
+_KEY_RX = re.compile(r"error|fail|fatal|panic|guru|brownout|watchdog|invalid|packet|wrong|overflow|undefined|permission|denied|port|memory|boot|psram|stack|conf|chip|baud|upload", re.I)
 _GCC_RX = re.compile(r"^(?P<f>(?:[A-Za-z]:[\\/])?[^:\n]+?):(?P<l>\d+):(?:(?P<c>\d+):)? (?P<s>fatal error|error|warning|note): (?P<m>.*)$")
 _PYTB_RX = re.compile(r'^\s*File "(?P<f>[^"]+)", line (?P<l>\d+)')
 
@@ -3185,6 +3240,8 @@ class ProblemCollector:
             f, l = self.pyloc
             self.pyloc = None
             return self._emit("error", ln.strip(), f, l, 1, ln)
+        if len(ln) > 600 or not _KEY_RX.search(ln):
+            return []
         d = diagnose_best(ln)
         if d and d.prio >= 1 and (d.id in ("connect_fail", "empty_flash", "brownout", "guru", "stack_overflow",
                                            "psram_missing", "partition_small", "dram_overflow", "port_busy", "port_gone", "invalid_ini",

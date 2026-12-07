@@ -15,7 +15,7 @@ A single-file desktop IDE (Python + Tkinter) for ESP32 boards. Edit, build, uplo
 - **PlatformIO:** Build / Upload / Monitor with progress bar, click an error to jump to the line, GitHub clone, ZIP-friendly project detection
 - **Chip box:** pick your chip; *Adapt project* writes a correct `[env:...]` for it. The chip is also auto-detected from `platformio.ini`
 - **Fast flashing:** starts at a high baud rate and automatically retries slower if the cable can't keep up
-- **Error Doctor + Problems panel:** explains common errors in plain words (missing library, wrong boot mode, brown-out, PSRAM mismatch, crash…), decodes crash backtraces, and copies a ready-made prompt for an AI chat
+- **Error Doctor + Problems panel:** explains common errors in plain words (missing library, wrong boot mode, brown-out, PSRAM mismatch, crash…), decodes crash backtraces
 - One-click MicroPython installer for ESP32-S3 (built in). For other chips the app opens the official download page and pre-fills the right flash offset
 - Auto-selects the likely board port (CH340/CH343/CP210x/native USB)
 

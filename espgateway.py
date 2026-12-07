@@ -2942,6 +2942,26 @@ class App(tk.Tk):
             return messagebox.showinfo("Error Doctor", "No known fix for this one yet.\nCheck the Console tab for the full message.")
         extra = ""
         for label, kind, arg in d.fixes:
+            if kind == "ini" and self.project:
+                ini = os.path.join(self.project, "platformio.ini")
+                ck = self.chip() if self.chip() != "auto" else DEFAULT_CHIP
+                if messagebox.askyesno("Repair platformio.ini", "Save the current platformio.ini as platformio.ini.bak and write a valid one for %s?" % CHIPS[ck]["name"]):
+                    try:
+                        import shutil as _sh
+                        if os.path.isfile(ini):
+                            _sh.copyfile(ini, ini + ".bak")
+                        with open(ini, "w", encoding="utf-8", newline="\n") as fh:
+                            fh.write(new_ini(ck))
+                        for t in self.tabs():
+                            if t.path and os.path.normcase(t.path) == os.path.normcase(ini) and not t.modified:
+                                self.nb.forget(t)
+                                t.destroy()
+                        self.load_envs()
+                        self.open_file(ini)
+                        self.log("✔ platformio.ini repaired (old one saved as platformio.ini.bak). Press Build.")
+                    except OSError as e:
+                        self.log("❌ %s" % e)
+                return
             if kind == "lib":
                 import webbrowser
                 webbrowser.open("https://registry.platformio.org/search?q=header%%3A%s" % arg["header"])
@@ -3049,6 +3069,9 @@ _rule("mp_oserror", r"OSError: \[Errno (\d+)\]", "MicroPython OSError",
 _rule("mp_import", r"ImportError: no module named '(\w+)'", "MicroPython module missing",
       "That module is not in the firmware or on the board's filesystem.", "Upload the .py file to the board (Board tab) or use mip.install().", 1)
 _rule("mp_memory", r"MemoryError", "Out of memory", "Heap is exhausted.", "Call gc.collect(), use smaller buffers or a PSRAM firmware build.", 1)
+_rule("invalid_ini", r"InvalidProjectConfError|Invalid '[^']*platformio\.ini'", "platformio.ini is not a valid config file",
+      "PlatformIO cannot read this project's platformio.ini - it must contain settings like [env:...], board = ..., not program code (the file may have been overwritten or saved with the wrong content).",
+      "Press Explain / Fix and choose Yes: the IDE saves your current file as platformio.ini.bak and writes a valid platformio.ini for the selected chip. Then press Build. Your C++ code belongs in src/main.cpp.", 4)
 _rule("port_gone", r"could not open port.*(?:FileNotFoundError|cannot find the file|No such file)|FileNotFoundError.*could not open port", "Port not found (board reset or unplugged)",
       "The selected COM/tty port no longer exists. Boards with native USB drop the port and bring it back (often with another number) whenever they reset.",
       "1. Put the board in download mode: hold BOOT, tap RESET, release BOOT.\n2. Press the refresh button (⟳) next to the port box and pick the port again - with native USB the COM number can change.\n3. Set the Chip box to your chip (e.g. ESP32-S3), not 'auto'.\n4. PlatformIO project: Run → Adapt project for the selected chip, then press Upload (F8).\n5. MicroPython only: Firmware tab → One-click install MicroPython.\nStill stuck? Try another USB cable (data cable, not charge-only) or another USB port, and close any other serial monitor.", 4)
@@ -3083,6 +3106,8 @@ def diagnose_best(text, scope="any"):
     d = Diag(d.id, d.title, d.why, d.fix, d.prio, d.fixes)
     if d.id == "missing_header":
         d.fixes = [("Search library for this header", "lib", dict(header=m.group(1)))]
+    elif d.id == "invalid_ini":
+        d.fixes = [("Replace with a valid platformio.ini", "ini", {})]
     elif d.id == "mp_oserror":
         code = m.group(1)
         names = {"116": "ETIMEDOUT - I2C/SPI/UART device did not answer (check wiring, address, pull-ups)",
@@ -3136,6 +3161,8 @@ class ProblemCollector:
 
     def feed(self, raw):
         ln = ANSI.sub("", raw).rstrip("\r\n")
+        if ln.startswith("Exception ignored in") or "atexit callback" in ln:
+            return []
         bt = parse_backtrace(ln)
         if bt:
             self.bt = bt
@@ -3160,7 +3187,7 @@ class ProblemCollector:
             return self._emit("error", ln.strip(), f, l, 1, ln)
         d = diagnose_best(ln)
         if d and d.prio >= 1 and (d.id in ("connect_fail", "empty_flash", "brownout", "guru", "stack_overflow",
-                                           "psram_missing", "partition_small", "dram_overflow", "port_busy", "port_gone",
+                                           "psram_missing", "partition_small", "dram_overflow", "port_busy", "port_gone", "invalid_ini",
                                            "watchdog", "baud_fail", "wrong_chip", "unknown_board", "pio_python",
                                            "no_upload_port", "undefined_ref", "mp_memory")):
             ev = self._emit("error", ln.strip()[:200], None, None, None, ln)

@@ -2464,8 +2464,7 @@ class App(tk.Tk):
     def sketch_from_tab(self):
         """Arduino-style: turn the current C++ tab into a hidden project so Build/Upload just work."""
         tab = self.cur_tab()
-        if not self.is_cpp_text(tab) or (tab.path and os.path.basename(tab.path).lower() not in ("main.cpp", "main.ino")
-                                         and self.project and self.is_pio):
+        if not self.is_cpp_text(tab):
             return False
         if tab.path and os.path.isfile(tab.path) and self.project:
             return False
@@ -2477,11 +2476,23 @@ class App(tk.Tk):
             root = "%s_%d" % (base_dir, n)
         try:
             os.makedirs(os.path.join(root, "src"))
+            ini_txt = new_ini(ck)
+            if ck != "esp8266":  # same generation of the Arduino core as today's Arduino IDE
+                ini_txt = ini_txt.replace("platform = espressif32", "platform = " + PIOARDUINO_URL, 1)
             with open(os.path.join(root, "platformio.ini"), "w", encoding="utf-8", newline="\n") as f:
-                f.write(new_ini(ck))
-            main = os.path.join(root, "src", "main.cpp")
+                f.write(ini_txt)
+            # .ino = Arduino-style: PlatformIO adds #include <Arduino.h> and function prototypes itself,
+            # so functions can be used before they are defined, exactly like in the Arduino IDE
+            main = os.path.join(root, "src", "main.ino")
+            code = tab.get_text()
+            cleaned = code.replace(SAMPLE_PY, "").rstrip("\n") + "\n" if SAMPLE_PY in code else code
             with open(main, "w", encoding="utf-8", newline="\n") as f:
-                f.write(tab.get_text())
+                f.write(cleaned)
+            if cleaned != code:
+                tab.text.delete("1.0", "end")
+                tab.text.insert("1.0", cleaned)
+                tab.text.edit_modified(False)
+                self.log("ℹ Removed the leftover Python sample text from your sketch.")
         except OSError as e:
             self.log("❌ Could not create the sketch folder: %s" % e)
             return False
@@ -3086,6 +3097,31 @@ class App(tk.Tk):
             return messagebox.showinfo("Error Doctor", "No known fix for this one yet.\nCheck the Console tab for the full message.")
         extra = ""
         for label, kind, arg in d.fixes:
+            if kind == "ini_platform" and self.project and self.is_pio:
+                ini = os.path.join(self.project, "platformio.ini")
+                try:
+                    with open(ini, encoding="utf-8", errors="replace") as fh:
+                        txt = fh.read()
+                    env = self.env_var.get() or (ini_envs(txt) or [""])[0]
+                    new = ini_set_key(txt, env, "platform", PIOARDUINO_URL)
+                    if new is None:
+                        return self.log("❌ Environment %s not found in platformio.ini" % env)
+                    if messagebox.askyesno("Switch platform", "Set platform = pioarduino (Arduino core 3.x) for env '%s'?\n"
+                                           "The old file is saved as platformio.ini.bak. The next build downloads the new toolchain "
+                                           "(a few minutes, once)." % env):
+                        import shutil as _sh
+                        _sh.copyfile(ini, ini + ".bak")
+                        with open(ini, "w", encoding="utf-8", newline="\n") as fh:
+                            fh.write(new)
+                        for t in self.tabs():
+                            if t.path and os.path.normcase(t.path) == os.path.normcase(ini) and not t.modified:
+                                self.nb.forget(t)
+                                t.destroy()
+                        self.load_envs()
+                        self.log("✔ Platform switched to pioarduino. Press Build / Upload.")
+                except OSError as e:
+                    self.log("❌ %s" % e)
+                return
             if kind == "ini" and self.project:
                 ini = os.path.join(self.project, "platformio.ini")
                 ck = self.chip() if self.chip() != "auto" else DEFAULT_CHIP
@@ -3164,6 +3200,9 @@ class App(tk.Tk):
 
 # ============================================================================ Error Doctor ==
 # [AK-WM] espgateway - Error Doctor by Advik Kenjale
+PIOARDUINO_URL = "https://github.com/pioarduino/platform-espressif32/releases/download/stable/platform-espressif32.zip"
+
+
 class Diag:
     def __init__(self, id, title, why, fix, prio=1, fixes=()):
         self.id, self.title, self.why, self.fix, self.prio, self.fixes = id, title, why, fix, prio, list(fixes)
@@ -3219,6 +3258,12 @@ _rule("invalid_ini", r"InvalidProjectConfError|Invalid '[^']*platformio\.ini'", 
 _rule("no_venv", r"ensurepip is not available|No module named venv|python3-venv", "Python 'venv' package missing",
       "Linux splits the venv module into its own package, and the IDE needs it to install PlatformIO privately.",
       "Open a terminal and run:  sudo apt install python3-venv   (Fedora: sudo dnf install python3-virtualenv). Then Board → Install / update PlatformIO.", 4)
+_rule("idf5_api", r"wifi_sta_mac_ip_list_t|esp_wifi_ap_get_sta_list_with_ip|esp_netif_pair_mac_ip_t|'(?:ESP_ARDUINO_VERSION_MAJOR|WiFi\.(?:setTxPower)).*not declared", "Needs a newer ESP32 Arduino core (3.x)",
+      "PlatformIO's official ESP32 platform is stuck on Arduino core 2.x. This code uses features that only exist in core 3.x (the one the Arduino IDE ships today).",
+      "Press Explain / Fix and choose Yes: the IDE switches this project's platform to pioarduino (Arduino core 3.x). The first build downloads a lot, then it is fast.", 3)
+_rule("py_in_cpp", r"'(?:import|from|print)' does not name a type|expected unqualified-id before '(?:import|from)'", "Python code inside a C++ sketch",
+      "Lines like 'import time' or 'print(...)' are Python and cannot be compiled as C++.",
+      "Delete the Python lines at the line shown (often the old sample text left in the editor).", 3)
 _rule("port_gone", r"could not open port.*(?:FileNotFoundError|cannot find the file|No such file)|FileNotFoundError.*could not open port", "Port not found (board reset or unplugged)",
       "The selected COM/tty port no longer exists. Boards with native USB drop the port and bring it back (often with another number) whenever they reset.",
       "1. Put the board in download mode: hold BOOT, tap RESET, release BOOT.\n2. Press the refresh button (⟳) next to the port box and pick the port again - with native USB the COM number can change.\n3. Set the Chip box to your chip (e.g. ESP32-S3), not 'auto'.\n4. PlatformIO project: Run → Adapt project for the selected chip, then press Upload (F8).\n5. MicroPython only: Firmware tab → One-click install MicroPython.\nStill stuck? Try another USB cable (data cable, not charge-only) or another USB port, and close any other serial monitor.", 4)
@@ -3253,6 +3298,8 @@ def diagnose_best(text, scope="any"):
     d = Diag(d.id, d.title, d.why, d.fix, d.prio, d.fixes)
     if d.id == "missing_header":
         d.fixes = [("Search library for this header", "lib", dict(header=m.group(1)))]
+    elif d.id == "idf5_api":
+        d.fixes = [("Switch to the pioarduino platform (Arduino core 3.x)", "ini_platform", {})]
     elif d.id == "invalid_ini":
         d.fixes = [("Replace with a valid platformio.ini", "ini", {})]
     elif d.id == "mp_oserror":

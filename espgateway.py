@@ -911,6 +911,7 @@ class Board:  # [AK-WM] Advik Kenjale
         self.ser = None
         self.lock = threading.RLock()
         self.buf = b""
+        self.abort = False
 
     @property
     def connected(self):
@@ -922,24 +923,42 @@ class Board:  # [AK-WM] Advik Kenjale
         s.dtr = False
         s.rts = False
         s.open()
+        self.abort = False
         self.ser = s
 
     def close(self):
-        with self.lock:
-            if self.ser:
+        """Never blocks the window: a worker stuck reading a noisy/boot-looping board cannot hold us up."""
+        self.abort = True
+        got = self.lock.acquire(timeout=0.3)
+        try:
+            ser, self.ser = self.ser, None
+            if ser:
                 try:
-                    self.ser.close()
+                    ser.close()
                 except Exception:
                     pass
-            self.ser = None
+        finally:
+            if got:
+                self.lock.release()
 
     def _fill(self):
-        data = self.ser.read(self.ser.in_waiting or 1)
+        ser = self.ser
+        if ser is None or self.abort:
+            raise RuntimeError("Disconnected")
+        data = ser.read(ser.in_waiting or 1)
         self.buf += data
         return data
 
-    def read_until(self, end, timeout=5, cb=None):
-        last, emitted = time.time(), 0
+    @staticmethod
+    def _hard(timeout, hard):
+        if hard:
+            return hard
+        return timeout * 4 + 5 if timeout < 1e6 else 1e12  # long-running scripts may print for hours
+
+    def read_until(self, end, timeout=5, cb=None, hard=None):
+        start = last = time.time()
+        limit = self._hard(timeout, hard)
+        emitted = 0
         while True:
             i = self.buf.find(end)
             lim = i if i >= 0 else len(self.buf)
@@ -949,39 +968,42 @@ class Board:  # [AK-WM] Advik Kenjale
             if i >= 0:
                 out, self.buf = self.buf[:i + len(end)], self.buf[i + len(end):]
                 return out
-            if time.time() - last > timeout:
+            now = time.time()
+            # idle timeout AND an absolute deadline: a board that keeps printing (boot loop) can no longer stall us
+            if now - last > timeout or now - start > limit:
                 raise TimeoutError("Board did not answer (timeout)")
             if self._fill():
                 last = time.time()
 
     def read_exact(self, n, timeout=3):
-        last = time.time()
+        start = last = time.time()
         while len(self.buf) < n:
-            if time.time() - last > timeout:
+            now = time.time()
+            if now - last > timeout or now - start > timeout * 3:
                 raise TimeoutError("Board did not answer (timeout)")
             if self._fill():
                 last = time.time()
         out, self.buf = self.buf[:n], self.buf[n:]
         return out
 
-    def enter_raw(self):
-        for _ in range(3):
+    def enter_raw(self, attempts=3):
+        for _ in range(attempts):
             try:
                 self.ser.write(b"\r\x03\x03")
                 time.sleep(0.05)
                 self.ser.reset_input_buffer()
                 self.buf = b""
                 self.ser.write(b"\r\x01")
-                self.read_until(b"raw REPL; CTRL-B to exit\r\n>", 2)
+                self.read_until(b"raw REPL; CTRL-B to exit\r\n>", 2, hard=2)
                 return
             except TimeoutError:
                 pass
         raise RuntimeError("No MicroPython REPL found. The board needs MicroPython (Firmware tab).")
 
     @contextlib.contextmanager
-    def session(self):
+    def session(self, quick=False):
         with self.lock:
-            self.enter_raw()
+            self.enter_raw(1 if quick else 3)
             try:
                 yield
             finally:
@@ -2117,6 +2139,8 @@ class App(tk.Tk):
             try:
                 fn(*a)
             except Exception as e:
+                if self.b.abort:
+                    return  # connection was closed on purpose (Disconnect / Upload)
                 self.log("❌ %s" % e)
                 self.prog_done(False, "Error")
         threading.Thread(target=run, daemon=True).start()
@@ -2306,7 +2330,7 @@ class App(tk.Tk):
         def first():
             time.sleep(0.6)
             try:
-                self._refresh_board()
+                self._refresh_board(True)
             except Exception:
                 pass  # not MicroPython (e.g. Arduino firmware): console still works
         self.bg(first)
@@ -2398,9 +2422,20 @@ class App(tk.Tk):
         threading.Thread(target=work, daemon=True).start()
 
     # ------------------------------------------------------ PlatformIO ------
+    def pio_venv(self):
+        return os.path.join(os.path.expanduser("~"), ".espgateway", "pio-venv")
+
+    def pio_venv_bin(self, name):
+        d = self.pio_venv()
+        p = os.path.join(d, "Scripts" if os.name == "nt" else "bin", name + (".exe" if os.name == "nt" else ""))
+        return p if os.path.isfile(p) else None
+
     def pio_base(self):
         if importlib.util.find_spec("platformio"):
             return [sys.executable, "-m", "platformio"]
+        p = self.pio_venv_bin("pio")
+        if p:
+            return [p]
         for n in ("pio", "platformio"):
             p = shutil.which(n)
             if p:
@@ -2408,7 +2443,20 @@ class App(tk.Tk):
         return None
 
     def install_pio(self):
-        self.run_proc([sys.executable, "-m", "pip", "install", "-U", "platformio"], title="Installing PlatformIO…")
+        if os.name == "nt":
+            return self.run_proc([sys.executable, "-m", "pip", "install", "-U", "platformio"], title="Installing PlatformIO…")
+        # Linux/macOS: system pip is usually locked ("externally managed"), so use a private environment
+        d = self.pio_venv()
+
+        def pip_step(ok):
+            vp = self.pio_venv_bin("python")
+            if ok and vp:
+                self.run_proc([vp, "-m", "pip", "install", "-U", "platformio"], title="Installing PlatformIO…",
+                              on_done=lambda ok2: ok2 and self.log("✔ PlatformIO installed - press Upload again."))
+        if self.pio_venv_bin("python"):
+            return pip_step(True)
+        os.makedirs(os.path.dirname(d), exist_ok=True)
+        self.run_proc([sys.executable, "-m", "venv", d], title="Preparing PlatformIO environment…", on_done=pip_step)
 
     def is_cpp_text(self, tab):
         return bool(tab) and (tab.lang == "cpp" or (tab.lang == "text" and not tab.path and re.search(r"\bvoid\s+(setup|loop)\s*\(", tab.get_text())))
@@ -2694,8 +2742,8 @@ class App(tk.Tk):
     def remote_for(self, tab):
         return tab.remote or (self.remote_path(tab.path) if tab.path else "/main.py")
 
-    def _refresh_board(self):
-        with self.b.session():
+    def _refresh_board(self, quick=False):
+        with self.b.session(quick):
             out = self.b.exec(LS_CODE, 15)
         import ast
         self.q.put(("tree", ast.literal_eval(out.decode().strip())))
@@ -3168,6 +3216,9 @@ _rule("mp_memory", r"MemoryError", "Out of memory", "Heap is exhausted.", "Call 
 _rule("invalid_ini", r"InvalidProjectConfError|Invalid '[^']*platformio\.ini'", "platformio.ini is not a valid config file",
       "PlatformIO cannot read this project's platformio.ini - it must contain settings like [env:...], board = ..., not program code (the file may have been overwritten or saved with the wrong content).",
       "Press Explain / Fix and choose Yes: the IDE saves your current file as platformio.ini.bak and writes a valid platformio.ini for the selected chip. Then press Build. Your C++ code belongs in src/main.cpp.", 4)
+_rule("no_venv", r"ensurepip is not available|No module named venv|python3-venv", "Python 'venv' package missing",
+      "Linux splits the venv module into its own package, and the IDE needs it to install PlatformIO privately.",
+      "Open a terminal and run:  sudo apt install python3-venv   (Fedora: sudo dnf install python3-virtualenv). Then Board → Install / update PlatformIO.", 4)
 _rule("port_gone", r"could not open port.*(?:FileNotFoundError|cannot find the file|No such file)|FileNotFoundError.*could not open port", "Port not found (board reset or unplugged)",
       "The selected COM/tty port no longer exists. Boards with native USB drop the port and bring it back (often with another number) whenever they reset.",
       "1. Put the board in download mode: hold BOOT, tap RESET, release BOOT.\n2. Press the refresh button (⟳) next to the port box and pick the port again - with native USB the COM number can change.\n3. Set the Chip box to your chip (e.g. ESP32-S3), not 'auto'.\n4. PlatformIO project: Run → Adapt project for the selected chip, then press Upload (F8).\n5. MicroPython only: Firmware tab → One-click install MicroPython.\nStill stuck? Try another USB cable (data cable, not charge-only) or another USB port, and close any other serial monitor.", 4)
@@ -3234,7 +3285,7 @@ class Problem:
         self.count, self.notes, self.extra = 1, [], {}
 
 
-_KEY_RX = re.compile(r"error|fail|fatal|panic|guru|brownout|watchdog|invalid|packet|wrong|overflow|undefined|permission|denied|port|memory|boot|psram|stack|conf|chip|baud|upload", re.I)
+_KEY_RX = re.compile(r"venv|ensurepip|error|fail|fatal|panic|guru|brownout|watchdog|invalid|packet|wrong|overflow|undefined|permission|denied|port|memory|boot|psram|stack|conf|chip|baud|upload", re.I)
 _GCC_RX = re.compile(r"^(?P<f>(?:[A-Za-z]:[\\/])?[^:\n]+?):(?P<l>\d+):(?:(?P<c>\d+):)? (?P<s>fatal error|error|warning|note): (?P<m>.*)$")
 _PYTB_RX = re.compile(r'^\s*File "(?P<f>[^"]+)", line (?P<l>\d+)')
 
@@ -3286,7 +3337,7 @@ class ProblemCollector:
             return []
         d = diagnose_best(ln)
         if d and d.prio >= 1 and (d.id in ("connect_fail", "empty_flash", "brownout", "guru", "stack_overflow",
-                                           "psram_missing", "partition_small", "dram_overflow", "port_busy", "port_gone", "invalid_ini",
+                                           "psram_missing", "partition_small", "dram_overflow", "port_busy", "port_gone", "invalid_ini", "no_venv",
                                            "watchdog", "baud_fail", "wrong_chip", "unknown_board", "pio_python",
                                            "no_upload_port", "undefined_ref", "mp_memory")):
             ev = self._emit("error", ln.strip()[:200], None, None, None, ln)

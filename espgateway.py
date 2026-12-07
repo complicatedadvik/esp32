@@ -1259,6 +1259,7 @@ class EditorTab(ttk.Frame):
         t.bind("<<Modified>>", self.on_modified)
         t.bind("<Configure>", lambda e: self.ln.schedule())
         t.bind("<Control-MouseWheel>", lambda e: (app.zoom(1 if e.delta > 0 else -1), "break")[1])
+        t.bind("<Button-3>", app.editor_menu)
         t.bind("<Control-Button-4>", lambda e: (app.zoom(1), "break")[1])
         t.bind("<Control-Button-5>", lambda e: (app.zoom(-1), "break")[1])
         for seq, fn in app.keys.items():
@@ -1669,6 +1670,12 @@ class App(tk.Tk):
         self.add(m, "Undo", lambda: self.tcmd("edit_undo"), None, "Ctrl+Z")
         self.add(m, "Redo", lambda: self.tcmd("edit_redo"), None, "Ctrl+Y")
         m.add_separator()
+        self.add(m, "Cut", lambda: self.clip_event("<<Cut>>"), None, "Ctrl+X")
+        self.add(m, "Copy", lambda: self.clip_event("<<Copy>>"), None, "Ctrl+C")
+        self.add(m, "Paste", lambda: self.clip_event("<<Paste>>"), None, "Ctrl+V")
+        self.add(m, "Select all", self.select_all, "<Control-a>", "Ctrl+A")
+        self.add(m, "Copy all code", self.copy_all, "<Control-C>", "Ctrl+Shift+C")
+        m.add_separator()
         self.add(m, "Find…", lambda: self.show_find(), "<Control-f>", "Ctrl+F")
         self.add(m, "Replace…", lambda: self.show_find(), "<Control-h>", "Ctrl+H")
         self.add(m, "Find in files…", self.find_in_files, "<Control-F>", "Ctrl+Shift+F")
@@ -1806,6 +1813,7 @@ class App(tk.Tk):
                      state="readonly").pack(side="left")
         ttk.Button(inp, text="Send", command=self.send_line).pack(side="left")
         ttk.Button(inp, text="Clear", command=self.clear_console).pack(side="left")
+        self.console.bind("<Button-3>", self.console_menu)
         self.console.tag_bind("loc", "<Button-1>", self.on_loc_click)
         self.console.tag_bind("loc", "<Enter>", lambda e: self.console.configure(cursor="hand2"))
         self.console.tag_bind("loc", "<Leave>", lambda e: self.console.configure(cursor=""))
@@ -1933,6 +1941,63 @@ class App(tk.Tk):
         self.title(APP_NAME + " — %s%s" % (os.path.basename(self.project) + " · " if self.project else "", what))
         if t:
             t.on_move()
+
+    def clip_event(self, ev):
+        w = self.focus_get() or (self.cur_tab().text if self.cur_tab() else None)
+        if w is not None:
+            w.event_generate(ev)
+
+    def select_all(self):
+        """Ctrl+A: select everything in whatever has focus (Tk on Linux would jump to line start instead)."""
+        w = self.focus_get()
+        if w is None:
+            t = self.cur_tab()
+            w = t.text if t else None
+        if isinstance(w, tk.Text):
+            w.tag_add("sel", "1.0", "end-1c")
+        elif isinstance(w, (tk.Entry, ttk.Entry, ttk.Combobox)):
+            w.selection_range(0, "end")
+            w.icursor("end")
+        elif isinstance(w, tk.Listbox):
+            w.selection_set(0, "end")
+
+    def copy_all(self):
+        """Copy the whole file in the current editor tab to the clipboard."""
+        t = self.cur_tab()
+        if not t:
+            return self.log("⚠ No file open")
+        txt = t.get_text()
+        self.clipboard_clear()
+        self.clipboard_append(txt)
+        self.update()  # lets a clipboard manager keep it after the app closes
+        self.log("✔ Copied the whole file (%d lines, %d characters) to the clipboard" % (txt.count("\n") + 1, len(txt)))
+
+    def copy_console(self):
+        txt = self.console.get("1.0", "end-1c")
+        self.clipboard_clear()
+        self.clipboard_append(txt)
+        self.update()
+        self.log("✔ Copied the console output to the clipboard")
+
+    def editor_menu(self, e):
+        m = tk.Menu(self, tearoff=0)
+        for label, ev in (("Cut", "<<Cut>>"), ("Copy", "<<Copy>>"), ("Paste", "<<Paste>>")):
+            m.add_command(label=label, command=lambda ev=ev, w=e.widget: w.event_generate(ev))
+        m.add_separator()
+        m.add_command(label="Select all", command=self.select_all, accelerator="Ctrl+A")
+        m.add_command(label="Copy all code", command=self.copy_all, accelerator="Ctrl+Shift+C")
+        m.tk_popup(e.x_root, e.y_root)
+        return "break"
+
+    def console_menu(self, e):
+        m = tk.Menu(self, tearoff=0)
+        m.add_command(label="Copy", command=lambda: self.console.event_generate("<<Copy>>"))
+        m.add_command(label="Select all", command=lambda: self.console.tag_add("sel", "1.0", "end-1c"))
+        m.add_command(label="Copy all output", command=self.copy_console)
+        m.add_separator()
+        m.add_command(label="Clear", command=self.clear_console)
+        m.tk_popup(e.x_root, e.y_root)
+        return "break"
 
     def tcmd(self, name):
         t = self.cur_tab()

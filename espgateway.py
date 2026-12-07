@@ -1627,6 +1627,7 @@ class App(tk.Tk):
         m = tk.Menu(mb, tearoff=0)
         mb.add_cascade(label="File", menu=m)
         self.add(m, "New file", lambda: self.new_tab(""), "<Control-n>", "Ctrl+N")
+        self.add(m, "New sketch (Arduino C++)", self.new_sketch, "<Control-N>", "Ctrl+Shift+N")
         self.add(m, "Open file…", self.open_dialog, "<Control-o>", "Ctrl+O")
         self.add(m, "Open project folder…", self.open_project_dialog, "<Control-O>", "Ctrl+Shift+O")
         self.recent_menu = tk.Menu(m, tearoff=0, postcommand=self.fill_recent)
@@ -2409,9 +2410,48 @@ class App(tk.Tk):
     def install_pio(self):
         self.run_proc([sys.executable, "-m", "pip", "install", "-U", "platformio"], title="Installing PlatformIO…")
 
+    def is_cpp_text(self, tab):
+        return bool(tab) and (tab.lang == "cpp" or (tab.lang == "text" and not tab.path and re.search(r"\bvoid\s+(setup|loop)\s*\(", tab.get_text())))
+
+    def sketch_from_tab(self):
+        """Arduino-style: turn the current C++ tab into a hidden project so Build/Upload just work."""
+        tab = self.cur_tab()
+        if not self.is_cpp_text(tab) or (tab.path and os.path.basename(tab.path).lower() not in ("main.cpp", "main.ino")
+                                         and self.project and self.is_pio):
+            return False
+        if tab.path and os.path.isfile(tab.path) and self.project:
+            return False
+        ck = self.chip() if self.chip() != "auto" else DEFAULT_CHIP
+        base_dir = os.path.join(os.path.expanduser("~"), "espgateway_sketches", "sketch_" + time.strftime("%Y%m%d_%H%M%S"))
+        root, n = base_dir, 1
+        while os.path.exists(root):
+            n += 1
+            root = "%s_%d" % (base_dir, n)
+        try:
+            os.makedirs(os.path.join(root, "src"))
+            with open(os.path.join(root, "platformio.ini"), "w", encoding="utf-8", newline="\n") as f:
+                f.write(new_ini(ck))
+            main = os.path.join(root, "src", "main.cpp")
+            with open(main, "w", encoding="utf-8", newline="\n") as f:
+                f.write(tab.get_text())
+        except OSError as e:
+            self.log("❌ Could not create the sketch folder: %s" % e)
+            return False
+        tab.path, tab.remote, tab.modified = main, None, False
+        tab.set_lang(main)
+        self.open_project(root)
+        self.update_tab_title(tab)
+        self.log("✔ Sketch saved in %s  (chip: %s)" % (root, CHIPS[ck]["name"]))
+        return True
+
+    def new_sketch(self):
+        ck = self.chip() if self.chip() != "auto" else DEFAULT_CHIP
+        tab = self.new_tab(new_main(ck))
+        tab.set_lang("sketch.cpp")
+
     def pio_run(self, action, monitor=False):
-        if not (self.project and self.is_pio):
-            return self.log("⚠ Open a PlatformIO project folder (one with platformio.ini): File → Open project folder…")
+        if not (self.project and self.is_pio) and not self.sketch_from_tab():
+            return self.log("⚠ Paste or open C++ code (setup/loop) in the editor, or open a PlatformIO project folder.")
         base = self.pio_base()
         if not base:
             if messagebox.askyesno("PlatformIO", "PlatformIO is not installed. Install it now? (pip install platformio)"):
@@ -2814,6 +2854,8 @@ class App(tk.Tk):
             return
         if tab.lang == "python" and not (self.is_pio and tab.path and tab.path.endswith("extra_script.py")):
             return self.run_on_board(tab)
+        if self.is_cpp_text(tab) and not (self.is_pio and self.project):
+            return self.pio_run("upload", True)
         if self.is_pio:
             return self.pio_run("upload", True)
         self.log("⚠ To build C++ open the project folder (with platformio.ini). For Python, open a .py file.")

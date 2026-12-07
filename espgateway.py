@@ -2574,7 +2574,12 @@ class App(tk.Tk):
         tab.set_lang("sketch.cpp")
 
     def pio_run(self, action, monitor=False):
-        if not (self.project and self.is_pio) and not self.sketch_from_tab():
+        tab0 = self.cur_tab()
+        if tab0 is not None and not tab0.path and not tab0.remote and self.is_cpp_text(tab0):
+            # an unsaved C++ tab is a NEW sketch, even if another project is open
+            if not self.sketch_from_tab():
+                return
+        elif not (self.project and self.is_pio):
             return self.log("⚠ Paste or open C++ code (setup/loop) in the editor, or open a PlatformIO project folder.")
         base = self.pio_base()
         if not base:
@@ -2978,7 +2983,7 @@ class App(tk.Tk):
             return
         if tab.lang == "python" and not (self.is_pio and tab.path and tab.path.endswith("extra_script.py")):
             return self.run_on_board(tab)
-        if self.is_cpp_text(tab) and not (self.is_pio and self.project):
+        if self.is_cpp_text(tab) and (not tab.path or not (self.is_pio and self.project)):
             return self.pio_run("upload", True)
         if self.is_pio:
             return self.pio_run("upload", True)

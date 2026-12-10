@@ -32,7 +32,7 @@ from tkinter import ttk, filedialog, messagebox, simpledialog, font as tkfont
 # ---------------------------------------------------------------- credit / watermark ----
 __author__ = "Advik Kenjale"                                   # [AK-WM]
 __copyright__ = "Copyright (c) 2026 Advik Kenjale. All rights reserved."   # [AK-WM]
-__version__ = "3.2.0"
+__version__ = "3.3.0"
 APP_NAME = "espgateway"
 CREDIT = "By Advik Kenjale"                                     # [AK-WM]
 NOTICE = "(c) 2026 Advik Kenjale. Free for non-commercial use, sharing and modification with credit. Commercial use needs written permission."  # [AK-WM]
@@ -1725,7 +1725,7 @@ class App(tk.Tk):
 
         m = tk.Menu(mb, tearoff=0)
         mb.add_cascade(label="View", menu=m)
-        self.add(m, "Circuit view (3D)…", self.open_circuit, "<Control-e>", "Ctrl+E")
+        self.add(m, "Circuit editor…", self.open_circuit, "<Control-e>", "Ctrl+E")
         m.add_separator()
         self.add(m, "Zoom in", lambda: self.zoom(1), "<Control-equal>", "Ctrl +")
         self.add(m, "Zoom out", lambda: self.zoom(-1), "<Control-minus>", "Ctrl -")
@@ -2602,7 +2602,7 @@ class App(tk.Tk):
         return True
 
     def open_circuit(self):
-        """3D view of the board and everything connected to it."""
+        """2D editor for the board and everything connected to it."""
         win = getattr(self, "circ", None)
         if win is not None and win.winfo_exists():
             win.deiconify()
@@ -17823,10 +17823,11 @@ def selftest():
     check("circuit view: reserved pins and double use are flagged", lambda: len(check_circuit("esp32s3_devkitc1", [
         dict(type="led", name="a", pins={"SIG": 35}), dict(type="led", name="b", pins={"SIG": 4}), dict(type="buzzer", name="c", pins={"SIG": 4})])) >= 2)
 
-    def renders():
-        sc = CircuitScene("esp32s3_devkitc1", detect_circuit(sample, "cpp", "esp32s3_devkitc1"))
-        return all(len(render_prims(sc, y, p, 900, 600, 1.0, (0, 0))[0]) > 50 for y in (-0.45, 1.5, 3.0) for p in (0.95, 0.2, -0.8))
-    check("circuit view: 3D scene renders from every side", renders)
+    def layout_ok():
+        parts = detect_circuit(sample, "cpp", "esp32s3_devkitc1")
+        layout_parts("esp32s3_devkitc1", parts)
+        return all(abs(q["pos"][1]) > 20 for q in parts) and len(compute_wires("esp32s3_devkitc1", parts)) >= 4
+    check("circuit editor: parts are placed clear of the board and wired", layout_ok)
     width = max(len(n) for n, _ in res)
     for n, ok in res:
         print("%s  %s" % ("PASS" if ok else "FAIL", n.ljust(width)))
@@ -18092,19 +18093,7 @@ def wiring_text(board_key, parts):
     return "\n".join(lines).rstrip() + "\n"
 
 
-# --------------------------------------------------------------------------------- 3D geometry ----
-def _box(cx, cy, cz, sx, sy, sz, color, bottom=False, bias=0.0):
-    x0, x1, y0, y1, z0, z1 = cx - sx / 2, cx + sx / 2, cy - sy / 2, cy + sy / 2, cz - sz / 2, cz + sz / 2
-    f = [((0, 1, 0), [(x0, y1, z0), (x1, y1, z0), (x1, y1, z1), (x0, y1, z1)], color, bias),
-         ((1, 0, 0), [(x1, y0, z0), (x1, y1, z0), (x1, y1, z1), (x1, y0, z1)], color, bias),
-         ((-1, 0, 0), [(x0, y0, z0), (x0, y1, z0), (x0, y1, z1), (x0, y0, z1)], color, bias),
-         ((0, 0, 1), [(x0, y0, z1), (x1, y0, z1), (x1, y1, z1), (x0, y1, z1)], color, bias),
-         ((0, 0, -1), [(x0, y0, z0), (x1, y0, z0), (x1, y1, z0), (x0, y1, z0)], color, bias)]
-    if bottom:
-        f.append(((0, -1, 0), [(x0, y0, z0), (x1, y0, z0), (x1, y0, z1), (x0, y0, z1)], color, bias))
-    return f
-
-
+# ------------------------------------------------------------------------------------ board pin geometry ----
 def pin_positions(board_key):
     """[(row_name, index, label, kind, gpio, (x, y, z))]. Row 0 is at +z, row 1 at -z; x runs from the antenna end (+) to the USB end (-)."""
     b, out = BOARDS[board_key], []
@@ -18115,197 +18104,122 @@ def pin_positions(board_key):
     return out
 
 
-def board_faces(board_key):
-    b = BOARDS[board_key]
-    L, W = b["size"]
-    f = _box(0, -0.8, 0, L, 1.6, W, "#0b6b3a", bottom=True)
-    ml, mw = b["module"]
-    f += _box(L / 2 - ml / 2 - 0.5 - 6, 1.6, 0, ml - 6, 3.0, mw, "#9aa0a6")          # metal shield
-    f += _box(L / 2 - 3.5, 0.15, 0, 6, 0.3, mw, "#1b5e20", bias=0.4)                   # antenna area
-    for k in range(b["usb"]):
-        z = 0 if b["usb"] == 1 else (-6.5 if k == 0 else 6.5)
-        f += _box(-L / 2 + 3.5, 1.6, z, 8.5, 3.2, 8.5, "#b0bec5")
-    for z, col in ((W / 2 - 4.5, "#212121"), (W / 2 - 4.5 - 7.5, "#212121")):
-        f += _box(-L / 2 + 14, 1.0, z if b["usb"] == 2 else z - 4, 4, 2.0, 4, col)       # BOOT / RESET buttons
-    for r, (rname, row) in enumerate(b["rows"]):
-        n, z = len(row), (b["gap"] / 2) * (1 if r == 0 else -1)
-        cx = (4 if b["exact"] else 0)
-        f += _box(cx, 1.25, z, n * 2.54, 2.5, 2.54, "#212121")
-    return f
-
-
-class CircuitScene:
-    """All static + per-part 3D data for the viewer: faces, wires, labels, terminals."""
-
-    def __init__(self, board_key, parts, sel=None):
-        self.key, self.parts = board_key, parts
-        b = BOARDS[board_key]
-        self.pins = pin_positions(board_key)
-        self.faces = board_faces(board_key)
-        self.labels, self.wires, self.pinstate = [], [], {}
-        gp = {g: pos for _, _, _, _, g, pos in self.pins if g is not None}
-        rails = {k: [(pos, rname) for rname, _, _, kk, _, pos in self.pins if kk == k] for k in ("3v3", "5v", "gnd")}
-        problems = {g for s, _, g in check_circuit(board_key, parts) if g is not None and s == "bad"}
-        used_rail = {}
-        lay = {1: [-70.0, 0, 0.0, 0.0], -1: [-70.0, 0, 0.0, 0.0]}   # per side: [x cursor, -, row offset, row depth]
-        W = b["gap"]
-        info = []
-        for idx, p in enumerate(parts):
-            roles0 = PART_TYPES[p["type"]]["roles"]
-            gpos0 = [gp[p["pins"][r]] for r, _ in roles0 if p["pins"].get(r) in gp]
-            info.append((1 if (not gpos0 or sum(g[2] for g in gpos0) >= 0) else -1,
-                         sum(g[0] for g in gpos0) / len(gpos0) if gpos0 else 0.0, idx, p))
-        info.sort(key=lambda q: (q[0], q[1]))   # parts nearest the USB end first on each side: fewer crossing wires
-        for side, avgx, idx, p in info:
-            t = PART_TYPES[p["type"]]
-            roles = t["roles"]
-            sx, sy, sz = t["size"]
-            st = lay[side]
-            if st[0] + sx > 70 and st[0] > -70.0:      # row full: start a new row further out
-                st[0], st[2], st[3] = -70.0, st[2] + st[3] + 10, 0.0
-            px = st[0] + sx / 2
-            pz = side * (W / 2 + 22 + st[2] + sz / 2)
-            st[0] += sx + 8
-            st[3] = max(st[3], sz)
-            col = t["color"]
-            self.faces += _box(px, sy / 2, pz, sx, sy, sz, col)
-            if p["type"] in ("oled",):
-                self.faces += _box(px, sy + 0.05, pz, sx - 5, 0.1, sz - 5, "#000000", bias=0.6)
-            if p["type"] == "led":
-                self.faces += _box(px, sy + 1.5, pz, 4, 3, 4, "#ff8a80", bias=0)
-            self.labels.append(((px, sy + 4, pz), p["name"], "part", idx))
-            terms = [(r, "role") for r, _ in roles] + [(r, "rail") for r in t["power"]]
-            n = len(terms)
-            sig_i = 0
-            for ti, (name, kind) in enumerate(terms):
-                tx = px + (ti - (n - 1) / 2) * min(5.0, sx / (n + 1))
-                tpos = (tx, sy * 0.5, pz - side * sz / 2)
-                self.faces += _box(tx, sy * 0.5, pz - side * (sz / 2 + 0.4), 1.4, 1.4, 0.8, "#fafafa", bias=0.5)
-                if kind == "role":
-                    g = p["pins"].get(name)
-                    if g not in gp:
-                        continue
-                    start, color = gp[g], ROLE_COLOR.get(name) or SIG_COLORS[(idx + sig_i) % len(SIG_COLORS)]
-                    sig_i += 1
-                    self.pinstate[g] = "bad" if g in problems else "used"
-                else:
-                    cands = rails[name]
-                    if not cands:
-                        continue
-                    same = [c for c in cands if (c[0][2] >= 0) == (side > 0)] or cands
-                    best = min(same, key=lambda c: abs(c[0][0] - tx) + 6 * used_rail.get((name, c[0]), 0))
-                    used_rail[(name, best[0])] = used_rail.get((name, best[0]), 0) + 1
-                    start, color = best[0], RAIL_COLOR[name]
-                lift = 10 + (ti % 3) * 4 + abs(pz - start[2]) * 0.12
-                ctrl = ((start[0] + tpos[0]) / 2, max(start[1], tpos[1]) + lift, (start[2] + tpos[2]) / 2)
-                pts = []
-                for s in range(11):
-                    u = s / 10
-                    pts.append(tuple((1 - u) ** 2 * start[a] + 2 * u * (1 - u) * ctrl[a] + u * u * tpos[a] for a in range(3)))
-                self.wires.append((pts, color))
-        for rname, i, nm, k, g, pos in self.pins:
-            state = self.pinstate.get(g) if g is not None else None
-            col = {"3v3": "#ff7043", "5v": "#ffa726", "gnd": "#9e9e9e", "rst": "#b0bec5"}.get(k, "#d4af37")
-            if state == "used":
-                col = "#00e676"
-            elif state == "bad":
-                col = "#ff1744"
-            elif g is not None and b["notes"].get(g, ("",))[0] in ("bad", "warn"):
-                col = "#ff9100" if b["notes"][g][0] == "warn" else "#8d3b3b"
-            self.faces += _box(pos[0], pos[1] - 0.2, pos[2], 1.7, 0.4, 1.7, col, bias=0.5)
-            sgn = 1 if pos[2] > 0 else -1
-            self.labels.append(((pos[0], 0.3, pos[2] + sgn * (5.0 + (i % 2) * 3.6)), nm, "pin", (rname, i, nm, k, g)))   # staggered: neighbours never overlap
-        self._recenter()
-
-    def _recenter(self):
-        """Centre the scene on the origin and remember its size, so everything always fits the window."""
-        pts = [q for _n, f, _c, _b in self.faces for q in f] + [q for w, _c in self.wires for q in w]
-        mx = (min(q[0] for q in pts) + max(q[0] for q in pts)) / 2
-        mz = (min(q[2] for q in pts) + max(q[2] for q in pts)) / 2
-        self.faces = [(n, [(x - mx, y, z - mz) for x, y, z in f], c, b) for n, f, c, b in self.faces]
-        self.wires = [([(x - mx, y, z - mz) for x, y, z in w], c) for w, c in self.wires]
-        self.labels = [((q[0] - mx, q[1], q[2] - mz), t, k, r) for q, t, k, r in self.labels]
-        self.radius = max(math.hypot(q[0] - mx, q[2] - mz) for q in pts) + 8.0
-
-
-# ============================================================================ 3D circuit window ==
+# ============================================================================ 2D circuit editor ==
 # [AK-WM] espgateway - Advik Kenjale
-_SHADE = {}
+def part_footprint(p):
+    """Top-down size in mm. Small parts get a minimum size so their name and terminal labels stay readable."""
+    t = PART_TYPES[p["type"]]
+    return max(t["size"][0], 22), max(t["size"][2], 12)
 
 
-def _shade(hexcol, k):
-    key = (hexcol, round(k, 2))
-    v = _SHADE.get(key)
-    if v is None:
-        r, g, b = int(hexcol[1:3], 16), int(hexcol[3:5], 16), int(hexcol[5:7], 16)
-        v = "#%02x%02x%02x" % (min(255, int(r * k)), min(255, int(g * k)), min(255, int(b * k)))
-        _SHADE[key] = v
-    return v
+def part_terminals(p):
+    """[(name, kind)]: the part's signal pins first, then its power rails."""
+    t = PART_TYPES[p["type"]]
+    return [(r, "role") for r, _ in t["roles"]] + [(r, "rail") for r in t["power"]]
 
 
-_LIGHT = (-0.352, 0.755, -0.553)
+def layout_parts(board_key, parts, force=False):
+    """Give every part without a position a free spot above/below the board, nearest the pins it uses (pure)."""
+    b = BOARDS[board_key]
+    half = b["size"][1] / 2
+    gp = {g: pos for _, _, _, _, g, pos in pin_positions(board_key) if g is not None}
+    placed = [] if force else [(p["pos"][0] - part_footprint(p)[0] / 2, p["pos"][1] - part_footprint(p)[1] / 2,
+                                p["pos"][0] + part_footprint(p)[0] / 2, p["pos"][1] + part_footprint(p)[1] / 2) for p in parts if p.get("pos")]
+    todo = []
+    for idx, p in enumerate(parts):
+        if p.get("pos") and not force:
+            continue
+        pts = [gp[v] for v in p["pins"].values() if v in gp]
+        side = 1 if (not pts or sum(q[2] for q in pts) >= 0) else -1
+        todo.append((side, sum(q[0] for q in pts) / len(pts) if pts else 0.0, idx))
+    for side, _ax, idx in sorted(todo):
+        p = parts[idx]
+        w, d = part_footprint(p)
+        done = False
+        for row in range(8):
+            zc = side * (half + 32 + row * 30 + d / 2)
+            x = -75.0
+            while x + w <= 75:
+                r = (x, zc - d / 2, x + w, zc + d / 2)
+                if all(r[2] + 4 <= a or r[0] - 4 >= c or r[3] + 4 <= b2 or r[1] - 4 >= d2 for a, b2, c, d2 in placed):
+                    p["pos"] = [round(x + w / 2, 1), round(zc, 1)]
+                    placed.append(r)
+                    done = True
+                    break
+                x += 3.0
+            if done:
+                break
+        if not done:
+            p["pos"] = [0.0, side * (half + 32)]
 
 
-def render_prims(scene, yaw, pitch, w, h, zoom, pan, D=700.0):
-    """Project the scene. Returns (prims sorted far->near, labels). Pure maths: no Tk needed (used by the self-test too)."""
-    cyw, syw, cp, sp = math.cos(yaw), math.sin(yaw), math.cos(pitch), math.sin(pitch)
-    sc = min(w, h * 1.35) * 0.56 / scene.radius * zoom   # the whole scene always fits, whatever the rotation
-    cx, cy = w / 2 + pan[0], h / 2 + pan[1]
-    prims = []
-    for n, pts, col, bias in scene.faces:
-        x1 = n[0] * cyw + n[2] * syw
-        z1 = -n[0] * syw + n[2] * cyw
-        ny, nz = n[1] * cp + z1 * sp, -n[1] * sp + z1 * cp
-        tp = []
-        for (x, y, z) in pts:
-            xa, za = x * cyw + z * syw, -x * syw + z * cyw
-            tp.append((xa, y * cp + za * sp, -y * sp + za * cp))
-        m = len(tp)
-        mx, my, mz = sum(q[0] for q in tp) / m, sum(q[1] for q in tp) / m, sum(q[2] for q in tp) / m
-        if x1 * mx + ny * my + nz * (mz + D) >= 0:
-            continue  # facing away
-        k = 0.45 + 0.55 * max(0.0, x1 * _LIGHT[0] + ny * _LIGHT[1] + nz * _LIGHT[2])
-        flat = []
-        for q in tp:
-            f = D / (D + q[2])
-            flat += [cx + q[0] * f * sc, cy - q[1] * f * sc]
-        prims.append((mz - bias, 0, flat, _shade(col, k), _shade(col, k * 0.55)))
-    for pts, color in scene.wires:
-        proj = []
-        for (x, y, z) in pts:
-            xa, za = x * cyw + z * syw, -x * syw + z * cyw
-            y2, z2 = y * cp + za * sp, -y * sp + za * cp
-            f = D / (D + z2)
-            proj.append((cx + xa * f * sc, cy - y2 * f * sc, z2))
-        for i in range(len(proj) - 1):
-            a, b = proj[i], proj[i + 1]
-            prims.append(((a[2] + b[2]) / 2 - 0.3, 1, [a[0], a[1], b[0], b[1]], color, None))
-    prims.sort(key=lambda q: -q[0])
-    labels = []
-    for (x, y, z), text, kind, ref in scene.labels:
-        xa, za = x * cyw + z * syw, -x * syw + z * cyw
-        y2, z2 = y * cp + za * sp, -y * sp + za * cp
-        f = D / (D + z2)
-        labels.append((cx + xa * f * sc, cy - y2 * f * sc, text, kind, ref, z2))
-    return prims, labels, sp > 0.05
+def pin_states(board_key, parts):
+    bad = {g for s, _, g in check_circuit(board_key, parts) if g is not None and s == "bad"}
+    st = {}
+    for p in parts:
+        for r, _ in PART_TYPES[p["type"]]["roles"]:
+            g = p["pins"].get(r)
+            if g is not None:
+                st[g] = "bad" if g in bad else "used"
+    return st
+
+
+def compute_wires(board_key, parts):
+    """[(start_xz, end_xz, color, part_index, terminal)]: start on the board pin, end on the part's terminal (pure)."""
+    pins = pin_positions(board_key)
+    gp = {g: (pos[0], pos[2]) for _, _, _, _, g, pos in pins if g is not None}
+    rails = {k: [(pos[0], pos[2]) for _, _, _, kk, _, pos in pins if kk == k] for k in ("3v3", "5v", "gnd")}
+    used, out = {}, []
+    for idx, p in enumerate(parts):
+        if not p.get("pos"):
+            continue
+        px, pz = p["pos"]
+        w, d = part_footprint(p)
+        above = pz > 0
+        ez = pz - d / 2 if above else pz + d / 2          # the edge that faces the board
+        terms = part_terminals(p)
+        n, sig = len(terms), 0
+        for ti, (name, kind) in enumerate(terms):
+            tx = px + (ti - (n - 1) / 2) * min(5.0, w / (n + 1))
+            if kind == "role":
+                g = p["pins"].get(name)
+                if g not in gp:
+                    continue
+                start, color = gp[g], ROLE_COLOR.get(name) or SIG_COLORS[(idx + sig) % len(SIG_COLORS)]
+                sig += 1
+            else:
+                cands = rails[name]
+                if not cands:
+                    continue
+                same = [c for c in cands if (c[1] >= 0) == above] or cands
+                start = min(same, key=lambda c: abs(c[0] - tx) + 6 * used.get((name, c), 0))
+                used[(name, start)] = used.get((name, start), 0) + 1
+                color = RAIL_COLOR[name]
+            out.append((start, (tx, ez), color, idx, name))
+    return out
+
+
+def _text_on(hexcol):
+    r, g, b = int(hexcol[1:3], 16), int(hexcol[3:5], 16), int(hexcol[5:7], 16)
+    return "#212121" if 0.299 * r + 0.587 * g + 0.114 * b > 150 else "#ffffff"
 
 
 class CircuitView(tk.Toplevel):
-    """Interactive 3D wiring view: rotate (drag), pan (right-drag / Shift-drag), zoom (wheel), double-click resets."""
+    """Flat 2D wiring editor: drag parts, drag from a board pin onto a part to wire it, wheel = zoom, empty-drag = move."""
 
     def __init__(self, app):
         super().__init__(app)
         self.app = app
-        self.title("Circuit view (3D) - " + APP_NAME)
+        self.title("Circuit editor - " + APP_NAME)
         self.geometry("1200x760")
         self.state_key = app.project or "scratch"
         saved = (app.cfg.get("circuits") or {}).get(self.state_key, {})
         chip = app.chip() if app.chip() != "auto" else "esp32s3"
         self.board_key = saved.get("board") if saved.get("board") in BOARDS else default_board_for_chip(chip)
         self.parts = saved.get("parts", [])
-        self.yaw, self.pitch, self.zoom, self.pan = -0.45, 0.95, 1.0, [0.0, 0.0]
-        self.sel, self.hits, self._last, self.scene = None, [], (0, 0), None
-        self.spin = tk.BooleanVar(value=False)
+        self.sc, self.ox, self.oy, self.fit_pending = 8.0, 0.0, 0.0, True
+        self.sel, self.mode, self.grab, self.rubber = None, None, (0, 0), None
+        self.pin_hits, self.part_rects, self._last = [], [], (0, 0)
         left = ttk.Frame(self, padding=8)
         left.pack(side="left", fill="y")
         ttk.Label(left, text="Board").pack(anchor="w")
@@ -18323,47 +18237,49 @@ class CircuitView(tk.Toplevel):
         self.tree.column("t", width=130)
         self.tree.column("p", width=170)
         self.tree.pack(fill="x")
-        self.tree.bind("<<TreeviewSelect>>", self.on_sel)
+        self.tree.bind("<<TreeviewSelect>>", self.on_tree_sel)
         self.tree.bind("<Double-1>", lambda e: self.edit_sel())
         ttk.Label(left, text="Checks").pack(anchor="w", pady=(8, 0))
         self.checks = tk.Text(left, height=10, width=44, wrap="word", bd=0, highlightthickness=1, font=("TkDefaultFont", 9))
         self.checks.pack(fill="x")
-        self.checks.tag_configure("bad", foreground="#e53935")
-        self.checks.tag_configure("warn", foreground="#fb8c00")
-        self.checks.tag_configure("ok", foreground="#43a047")
+        for tag, col in (("bad", "#e53935"), ("warn", "#fb8c00"), ("ok", "#43a047")):
+            self.checks.tag_configure(tag, foreground=col)
         row = ttk.Frame(left)
         row.pack(fill="x", pady=6)
         ttk.Button(row, text="Copy wiring list", command=self.copy_wiring).pack(side="left", padx=1)
-        ttk.Button(row, text="Reset view", command=self.reset_view).pack(side="left", padx=1)
-        ttk.Checkbutton(row, text="Spin", variable=self.spin).pack(side="left", padx=6)
-        self.info = ttk.Label(left, text="Hover a pin to see what it does.\nDrag = rotate · Shift/right-drag = move · wheel = zoom",
-                              wraplength=300, justify="left")
+        ttk.Button(row, text="Tidy parts", command=self.tidy).pack(side="left", padx=1)
+        ttk.Button(row, text="Fit view", command=self.fit_view).pack(side="left", padx=1)
+        self.info = ttk.Label(left, wraplength=300, justify="left",
+                              text="Drag a part to move it.\nDrag from a board pin onto a part to wire it.\nWheel = zoom · drag empty space = move view\nRight-click a part for more.")
         self.info.pack(fill="x", pady=4)
-        self.cv = tk.Canvas(self, highlightthickness=0, cursor="fleur")
+        self.cv = tk.Canvas(self, highlightthickness=0, takefocus=1)
         self.cv.pack(side="right", fill="both", expand=True)
         cv = self.cv
-        cv.bind("<ButtonPress-1>", lambda e: setattr(self, "_last", (e.x, e.y)))
+        cv.bind("<ButtonPress-1>", self.on_press)
         cv.bind("<B1-Motion>", self.on_drag)
-        cv.bind("<ButtonPress-3>", lambda e: setattr(self, "_last", (e.x, e.y)))
-        cv.bind("<B3-Motion>", lambda e: self.on_drag(e, True))
-        cv.bind("<MouseWheel>", lambda e: self.on_zoom(1 if e.delta > 0 else -1))
-        cv.bind("<Button-4>", lambda e: self.on_zoom(1))
-        cv.bind("<Button-5>", lambda e: self.on_zoom(-1))
+        cv.bind("<ButtonRelease-1>", self.on_release)
+        cv.bind("<ButtonPress-3>", self.on_right)
+        cv.bind("<MouseWheel>", lambda e: self.on_zoom(e, 1 if e.delta > 0 else -1))
+        cv.bind("<Button-4>", lambda e: self.on_zoom(e, 1))
+        cv.bind("<Button-5>", lambda e: self.on_zoom(e, -1))
         cv.bind("<Motion>", self.on_hover)
-        cv.bind("<Double-Button-1>", lambda e: self.reset_view())
+        cv.bind("<Double-Button-1>", self.on_double)
+        cv.bind("<Delete>", lambda e: self.remove_sel())
         cv.bind("<Configure>", lambda e: self.draw())
-        self.protocol("WM_DELETE_WINDOW", self.destroy)
         self.rebuild()
         if not self.parts:
             self.detect(silent=True)
-        self.after(40, self.tick)
 
     # ------------------------------------------------------------------ model ----
-    def rebuild(self, save=True):
-        self.scene = CircuitScene(self.board_key, self.parts)
+    def rebuild(self, save=True, relayout=False):
+        layout_parts(self.board_key, self.parts, force=relayout)
         self.tree.delete(*self.tree.get_children())
         for i, p in enumerate(self.parts):
             self.tree.insert("", "end", iid=str(i), values=(p["name"], " ".join("%s=%s" % kv for kv in p["pins"].items())))
+        if self.sel is not None and self.sel < len(self.parts):
+            self.tree.selection_set(str(self.sel))
+        else:
+            self.sel = None
         self.checks.configure(state="normal")
         self.checks.delete("1.0", "end")
         res = check_circuit(self.board_key, self.parts)
@@ -18383,24 +18299,27 @@ class CircuitView(tk.Toplevel):
 
     def on_board(self, _e=None):
         self.board_key = next(k for k, b in BOARDS.items() if b["name"] == self.board_var.get())
-        self.rebuild()
+        self.fit_pending = True
+        self.rebuild(relayout=True)
 
     def detect(self, silent=False):
         tab = self.app.cur_tab()
         if not tab:
             return self.info.config(text="Open a file first, then press Detect.")
-        src = tab.get_text()
-        lang = "python" if tab.lang == "python" else "cpp"
-        found = detect_circuit(src, lang, self.board_key)
+        found = detect_circuit(tab.get_text(), "python" if tab.lang == "python" else "cpp", self.board_key)
         if not found:
             if not silent:
                 self.info.config(text="Nothing recognised in the current file (looks for pinMode, Wire.begin, NeoPixel, DHT, Servo, Pin(...) ...).")
             return
         if self.parts and not silent and not messagebox.askyesno("Detect", "Replace the current parts with the %d detected from your code?" % len(found), parent=self):
             return
-        self.parts = found
+        self.parts, self.sel, self.fit_pending = found, None, True
         self.info.config(text="Detected %d part(s) from your code. Check the pins match your real wiring." % len(found))
         self.rebuild()
+
+    def tidy(self):
+        self.fit_pending = True
+        self.rebuild(relayout=True)
 
     def part_dialog(self, part=None):
         d = tk.Toplevel(self)
@@ -18453,6 +18372,7 @@ class CircuitView(tk.Toplevel):
             name = nvar.get().strip() or PART_TYPES[t]["label"].split(" (")[0]
             if part:
                 part.update(type=t, name=name, pins=pins)
+                part.pop("pos", None) if t != part.get("type") else None
             else:
                 self.parts.append(dict(type=t, name=name, pins=pins))
             d.destroy()
@@ -18463,23 +18383,19 @@ class CircuitView(tk.Toplevel):
         ttk.Button(bar, text="Cancel", command=d.destroy).pack(side="left", padx=4)
         d.grab_set()
 
-    def cur_part(self):
-        s = self.tree.selection()
-        return self.parts[int(s[0])] if s else None
-
     def edit_sel(self):
-        p = self.cur_part()
-        if p:
-            self.part_dialog(p)
+        if self.sel is not None:
+            self.part_dialog(self.parts[self.sel])
 
     def remove_sel(self):
-        p = self.cur_part()
-        if p:
-            self.parts.remove(p)
+        if self.sel is not None and self.sel < len(self.parts):
+            del self.parts[self.sel]
+            self.sel = None
             self.rebuild()
 
-    def on_sel(self, _e=None):
-        self.sel = self.tree.selection()[0] if self.tree.selection() else None
+    def on_tree_sel(self, _e=None):
+        s = self.tree.selection()
+        self.sel = int(s[0]) if s else None
         self.draw()
 
     def copy_wiring(self):
@@ -18488,78 +18404,243 @@ class CircuitView(tk.Toplevel):
         self.info.config(text="✔ Wiring list copied to the clipboard.")
 
     # ------------------------------------------------------------------ view ----
-    def reset_view(self):
-        self.yaw, self.pitch, self.zoom, self.pan = -0.45, 0.95, 1.0, [0.0, 0.0]
+    def world(self, x, y):
+        return (x - self.ox) / self.sc, (self.oy - y) / self.sc
+
+    def fit_view(self):
+        self.fit_pending = True
         self.draw()
 
-    def on_drag(self, e, pan=False):
-        dx, dy = e.x - self._last[0], e.y - self._last[1]
-        self._last = (e.x, e.y)
-        if pan or (e.state & 1):
-            self.pan[0] += dx
-            self.pan[1] += dy
-        else:
-            self.yaw += dx * 0.01
-            self.pitch = max(-1.3, min(1.5, self.pitch + dy * 0.008))
+    def fit(self, w, h):
+        L, W = BOARDS[self.board_key]["size"]
+        xs, zs = [-L / 2 - 4, L / 2 + 4], [-W / 2 - 12, W / 2 + 12]
+        for p in self.parts:
+            if p.get("pos"):
+                pw, pd = part_footprint(p)
+                xs += [p["pos"][0] - pw / 2, p["pos"][0] + pw / 2]
+                zs += [p["pos"][1] - pd / 2, p["pos"][1] + pd / 2]
+        self.sc = max(1.5, min(w * 0.94 / (max(xs) - min(xs)), h * 0.92 / (max(zs) - min(zs))))
+        self.ox = w / 2 - (max(xs) + min(xs)) / 2 * self.sc
+        self.oy = h / 2 + (max(zs) + min(zs)) / 2 * self.sc
+
+    def on_zoom(self, e, d):
+        wx, wz = self.world(e.x, e.y)
+        self.sc = max(1.5, min(70.0, self.sc * (1.15 if d > 0 else 1 / 1.15)))
+        self.ox, self.oy = e.x - wx * self.sc, e.y + wz * self.sc
         self.draw()
 
-    def on_zoom(self, d):
-        self.zoom = max(0.4, min(4.0, self.zoom * (1.12 if d > 0 else 1 / 1.12)))
-        self.draw()
-
-    def tick(self):
-        if not self.winfo_exists():
-            return
-        if self.spin.get():
-            self.yaw += 0.015
-            self.draw()
-        self.after(40, self.tick)
-
-    def on_hover(self, e):
-        best, bd = None, 14 * 14
-        for x, y, ref in self.hits:
-            d = (x - e.x) ** 2 + (y - e.y) ** 2
+    def pin_at(self, x, y):
+        best, bd = None, 10 * 10
+        for sx, sy, ref in self.pin_hits:
+            d = (sx - x) ** 2 + (sy - y) ** 2
             if d < bd:
                 best, bd = ref, d
-        if best is None:
-            return
-        rname, i, nm, kind, g = best
-        txt = "%s pin %d: %s" % (rname, i + 1, nm if g is None else "GPIO%d" % g)
-        if g is not None:
-            note = BOARDS[self.board_key]["notes"].get(g)
-            if note:
-                txt += "\n" + note[1]
-            users = [("%s (%s)" % (p["name"], r)) for p in self.parts for r, v in p["pins"].items() if v == g]
-            if users:
-                txt += "\nUsed by: " + ", ".join(users)
-        self.info.config(text=txt)
+        return best
 
+    def part_at(self, x, y):
+        for x0, y0, x1, y1, idx in reversed(self.part_rects):
+            if x0 <= x <= x1 and y0 <= y <= y1:
+                return idx
+        return None
+
+    def on_press(self, e):
+        self.cv.focus_set()
+        self._last = (e.x, e.y)
+        pin = self.pin_at(e.x, e.y)
+        idx = self.part_at(e.x, e.y)
+        if pin is not None and pin[4] is not None and idx is None:
+            self.mode, self.rubber = "wire", (pin, e.x, e.y)
+        elif idx is not None:
+            self.mode, self.sel = "move", idx
+            wx, wz = self.world(e.x, e.y)
+            px, pz = self.parts[idx]["pos"]
+            self.grab = (px - wx, pz - wz)
+            self.tree.selection_set(str(idx))
+        else:
+            self.mode = "pan"
+            if self.sel is not None:
+                self.sel = None
+                self.tree.selection_remove(*self.tree.selection())
+        self.draw()
+
+    def on_drag(self, e):
+        if self.mode == "move" and self.sel is not None:
+            wx, wz = self.world(e.x, e.y)
+            self.parts[self.sel]["pos"] = [round(wx + self.grab[0], 1), round(wz + self.grab[1], 1)]
+        elif self.mode == "wire":
+            self.rubber = (self.rubber[0], e.x, e.y)
+        elif self.mode == "pan":
+            self.ox += e.x - self._last[0]
+            self.oy += e.y - self._last[1]
+        self._last = (e.x, e.y)
+        self.draw()
+
+    def on_release(self, e):
+        mode, self.mode = self.mode, None
+        if mode == "wire" and self.rubber:
+            pin, idx = self.rubber[0], self.part_at(e.x, e.y)
+            self.rubber = None
+            if idx is not None:
+                self.connect(pin[4], idx, e)
+            else:
+                self.draw()
+        elif mode == "move":
+            self.rebuild()
+
+    def connect(self, gpio, idx, e=None):
+        p = self.parts[idx]
+        roles = PART_TYPES[p["type"]]["roles"]
+
+        def put(r):
+            p["pins"][r] = gpio
+            self.sel = idx
+            self.info.config(text="Connected GPIO%d → %s / %s" % (gpio, p["name"], r))
+            self.rebuild()
+        if len(roles) == 1:
+            return put(roles[0][0])
+        m = tk.Menu(self, tearoff=0)
+        for r, _ in roles:
+            m.add_command(label="GPIO%d → %s" % (gpio, r), command=lambda r=r: put(r))
+        m.tk_popup(e.x_root, e.y_root) if e is not None else None
+
+    def on_right(self, e):
+        idx = self.part_at(e.x, e.y)
+        if idx is None:
+            return
+        self.sel = idx
+        self.tree.selection_set(str(idx))
+        p = self.parts[idx]
+        m = tk.Menu(self, tearoff=0)
+        m.add_command(label="Edit…", command=self.edit_sel)
+        m.add_command(label="Remove", command=self.remove_sel)
+        m.add_separator()
+        for r, _ in PART_TYPES[p["type"]]["roles"]:
+            if p["pins"].get(r) is not None:
+                m.add_command(label="Disconnect %s (GPIO%d)" % (r, p["pins"][r]), command=lambda r=r: (p["pins"].pop(r, None), self.rebuild()))
+        m.tk_popup(e.x_root, e.y_root)
+
+    def on_double(self, e):
+        idx = self.part_at(e.x, e.y)
+        if idx is not None:
+            self.sel = idx
+            self.edit_sel()
+        else:
+            self.fit_view()
+
+    def on_hover(self, e):
+        pin = self.pin_at(e.x, e.y)
+        if pin is not None:
+            rname, i, nm, kind, g = pin
+            txt = "%s pin %d: %s" % (rname, i + 1, nm if g is None else "GPIO%d" % g)
+            if g is not None:
+                note = BOARDS[self.board_key]["notes"].get(g)
+                if note:
+                    txt += "\n" + note[1]
+                users = ["%s (%s)" % (p["name"], r) for p in self.parts for r, v in p["pins"].items() if v == g]
+                if users:
+                    txt += "\nUsed by: " + ", ".join(users)
+            self.info.config(text=txt)
+            return
+        idx = self.part_at(e.x, e.y)
+        if idx is not None:
+            p = self.parts[idx]
+            self.info.config(text="%s  (%s)\n%s" % (p["name"], PART_TYPES[p["type"]]["label"], " ".join("%s=GPIO%s" % kv for kv in p["pins"].items())))
+
+    # ------------------------------------------------------------------ drawing ----
     def draw(self):
         c = self.cv
         w, h = c.winfo_width(), c.winfo_height()
-        if w < 60 or h < 60 or self.scene is None:
+        if w < 60 or h < 60:
             return
+        if self.fit_pending:
+            self.fit(w, h)
+            self.fit_pending = False
         dark = self.app.theme == "dark"
         c.configure(bg="#14171c" if dark else "#e9edf2")
         c.delete("all")
-        prims, labels, top_visible = render_prims(self.scene, self.yaw, self.pitch, w, h, self.zoom, self.pan)
-        for _, kind, pts, col, edge in prims:
-            if kind == 0:
-                c.create_polygon(pts, fill=col, outline=edge)
-            else:
-                c.create_line(pts, fill=col, width=max(2, int(2.4 * self.zoom)), capstyle="round")
-        fs = max(6, int(7 * self.zoom + 0.5))
+        sc = self.sc
+        X = lambda x: self.ox + x * sc
+        Z = lambda z: self.oy - z * sc
+        b = BOARDS[self.board_key]
+        L, W = b["size"]
         txt = "#cfd8dc" if dark else "#37474f"
-        self.hits = []
-        for x, y, text, kind, ref, _z in labels:
-            if kind == "pin":
-                if top_visible:
-                    c.create_text(x, y, text=text, fill=txt, font=("TkDefaultFont", fs))
-                    self.hits.append((x, y, ref))
-            else:
-                c.create_text(x, y, text=text, fill="#ffd54f" if str(ref) == self.sel else txt, font=("TkDefaultFont", fs + 2, "bold"))
+        c.create_rectangle(X(-L / 2), Z(W / 2), X(L / 2), Z(-W / 2), fill="#0b6b3a", outline="#064d29", width=2)
+        ml, mw = b["module"]
+        cx = L / 2 - ml / 2 - 6.5
+        c.create_rectangle(X(cx - (ml - 6) / 2), Z(mw / 2), X(cx + (ml - 6) / 2), Z(-mw / 2), fill="#9aa0a6", outline="#6b7075")
+        c.create_rectangle(X(L / 2 - 6.5), Z(mw / 2), X(L / 2 - 0.5), Z(-mw / 2), fill="#1b5e20", outline="#14471a")
+        for k in range(b["usb"]):
+            z = 0 if b["usb"] == 1 else (-6.5 if k == 0 else 6.5)
+            c.create_rectangle(X(-L / 2 - 0.5), Z(z + 4.25), X(-L / 2 + 8), Z(z - 4.25), fill="#b0bec5", outline="#78909c")
+        for zz in (W / 2 - 5, W / 2 - 13) if b["usb"] == 2 else (W / 2 - 9, W / 2 - 17):
+            c.create_rectangle(X(-L / 2 + 12), Z(zz + 2), X(-L / 2 + 16), Z(zz - 2), fill="#212121", outline="")
+        for r, (rname, row) in enumerate(b["rows"]):
+            n, z = len(row), (b["gap"] / 2) * (1 if r == 0 else -1)
+            hx = 4 if b["exact"] else 0
+            c.create_rectangle(X(hx - n * 1.27), Z(z + 1.27), X(hx + n * 1.27), Z(z - 1.27), fill="#212121", outline="")
+        states = pin_states(self.board_key, self.parts)
+        self.pin_hits = []
+        fs = max(6, min(11, int(sc * 1.5)))
+        half = max(2, 0.85 * sc)
+        for rname, i, nm, kind, g, pos in pin_positions(self.board_key):
+            x, z = pos[0], pos[2]
+            col = {"3v3": "#ff7043", "5v": "#ffa726", "gnd": "#9e9e9e", "rst": "#b0bec5"}.get(kind, "#d4af37")
+            st = states.get(g) if g is not None else None
+            note = b["notes"].get(g, ("",))[0] if g is not None else ""
+            if st == "used":
+                col = "#00e676"
+            elif st == "bad":
+                col = "#ff1744"
+            elif note == "bad":
+                col = "#8d3b3b"
+            elif note == "warn":
+                col = "#ff9100"
+            c.create_rectangle(X(x) - half, Z(z) - half, X(x) + half, Z(z) + half, fill=col, outline="#111")
+            sgn = 1 if z > 0 else -1
+            ly = Z(z + sgn * (4.2 + (i % 2) * 3.4))
+            c.create_text(X(x), ly, text=nm, fill=txt if st is None else "#00e676", font=("TkDefaultFont", fs))
+            self.pin_hits.append((X(x), Z(z), (rname, i, nm, kind, g)))
+        # wires (under the parts)
+        wires = compute_wires(self.board_key, self.parts)
+        outline = "#0b0d10" if dark else "#ffffff"
+        for (s, e, color, idx, name) in wires:
+            sx, sy, ex, ey = X(s[0]), Z(s[1]), X(e[0]), Z(e[1])
+            dd = max(14.0, abs(ey - sy) * 0.45) * (1 if ey > sy else -1)
+            pts = [sx, sy, sx, sy + dd, ex, ey - dd, ex, ey]
+            c.create_line(pts, smooth=True, splinesteps=18, fill=outline, width=5, capstyle="round")
+            c.create_line(pts, smooth=True, splinesteps=18, fill=color, width=3, capstyle="round")
+        # parts
+        self.part_rects = []
+        for idx, p in enumerate(self.parts):
+            if not p.get("pos"):
+                continue
+            t = PART_TYPES[p["type"]]
+            pw, pd = part_footprint(p)
+            px, pz = p["pos"]
+            x0, y0, x1, y1 = X(px - pw / 2), Z(pz + pd / 2), X(px + pw / 2), Z(pz - pd / 2)
+            self.part_rects.append((x0, y0, x1, y1, idx))
+            c.create_rectangle(x0, y0, x1, y1, fill=t["color"], outline="#ffd54f" if idx == self.sel else "#111", width=3 if idx == self.sel else 1)
+            if p["type"] == "led":
+                c.create_oval(x0 + (x1 - x0) * 0.2, y0 + (y1 - y0) * 0.2, x1 - (x1 - x0) * 0.2, y1 - (y1 - y0) * 0.2, fill="#ff8a80", outline="")
+            elif p["type"] == "oled":
+                c.create_rectangle(x0 + sc * 2, y0 + sc * 2, x1 - sc * 2, y1 - sc * 2, fill="#000", outline="#455a64")
+            tc = _text_on(t["color"]) if p["type"] != "oled" else "#ffffff"
+            c.create_text((x0 + x1) / 2, (y0 + y1) / 2, text=p["name"], fill=tc, font=("TkDefaultFont", max(8, min(13, int(sc * 1.7))), "bold"), width=max(40, x1 - x0))
+            terms = part_terminals(p)
+            n = len(terms)
+            above = pz > 0
+            for ti, (name, kind) in enumerate(terms):
+                tx = X(px + (ti - (n - 1) / 2) * min(5.0, pw / (n + 1)))
+                ty = y1 if above else y0
+                c.create_oval(tx - 3, ty - 3, tx + 3, ty + 3, fill="#fafafa", outline="#000")
+                if sc >= 4:
+                    c.create_text(tx, ty + (-9 if above else 9), text=name.replace("ESP_", ""), fill=txt, font=("TkDefaultFont", 7))
+        if self.mode == "wire" and self.rubber:
+            pin, mx, my = self.rubber
+            c.create_line(pin and [p[0] for p in self.pin_hits if p[2] == pin][0], [p[1] for p in self.pin_hits if p[2] == pin][0], mx, my,
+                          fill="#ffea00", width=3, dash=(6, 4))
         c.create_text(10, h - 10, anchor="sw", fill=txt, font=("TkDefaultFont", 9),
-                      text="USB end ◀   ▶ antenna end     (" + BOARDS[self.board_key]["name"] + ")")
+                      text="◀ USB end        antenna end ▶      " + b["name"])
 
 
 # [AK-WM] espgateway - Error Doctor by Advik Kenjale

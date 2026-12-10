@@ -20,7 +20,7 @@ A single-file desktop IDE (Python + Tkinter) for ESP32 boards. Edit, build, uplo
 - Auto-selects the likely board port (CH340/CH343/CP210x/native USB); notices plug/unplug and **reconnects by itself** when the board comes back
 - **Arduino-style sketches:** paste code and press Upload - no project folder needed. Libraries for your `#include`s are added automatically
 - **Examples** menu: Wi-Fi scanner, access point + web page, I2C scanner, chip/PSRAM info... in Arduino C++ and MicroPython
-- **3D circuit view** (🔌 Circuit button, Ctrl+E): a rotatable 3D model of your board with everything connected to it. It reads your sketch (`pinMode`, `Wire.begin`, NeoPixel, DHT, Servo, `Pin(...)`...) and draws the parts and wires, flags bad pin choices (reserved flash/PSRAM pins, strapping pins, input-only pins, double use), and can copy a wiring list. Exact pin layouts for the ESP32-S3-DevKitC-1 and ESP32 DevKit V1; other chips use an approximate generic board
+- **Circuit editor** (🔌 Circuit button, Ctrl+E): a flat 2D view of your board. Drag parts around, drag from a board pin onto a part to wire it, or let it read your sketch (`pinMode`, `Wire.begin`, NeoPixel, DHT, Servo, `Pin(...)`...) and draw the parts and wires for you. Warns about bad pin choices (reserved flash/PSRAM pins, strapping pins, input-only pins, double use) and copies a wiring list. Exact pin layouts for the ESP32-S3-DevKitC-1 and ESP32 DevKit V1; other chips use an approximate generic board
 - **Self-check:** `python espgateway.py --selftest` verifies the file (embedded firmware checksum, error rules, upload logic). The firmware is verified before every flash
 
 ## Install

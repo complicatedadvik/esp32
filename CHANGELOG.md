@@ -1,7 +1,7 @@
 # Changelog
 
-## 3.2.0
-- **3D circuit view** (🔌 Circuit, Ctrl+E): rotate/zoom/pan a 3D board, auto-detect parts and pins from the code, add/edit parts by hand, pin warnings, copyable wiring list, saved per project. Built-in 3D engine, no extra libraries.
+## 3.3.0
+- **Circuit editor** (🔌 Circuit, Ctrl+E), now flat **2D** and light: drag parts, drag from a pin onto a part to wire it, auto-detect parts and pins from the code, pin warnings, copyable wiring list, saved per project.
 
 ## 3.1.0
 - Arduino-style **sketch mode**: paste code, press Upload (builds a hidden project, `.ino` with automatic prototypes, Arduino core 3.x).

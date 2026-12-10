@@ -32,7 +32,7 @@ from tkinter import ttk, filedialog, messagebox, simpledialog, font as tkfont
 # ---------------------------------------------------------------- credit / watermark ----
 __author__ = "Advik Kenjale"                                   # [AK-WM]
 __copyright__ = "Copyright (c) 2026 Advik Kenjale. All rights reserved."   # [AK-WM]
-__version__ = "3.0.0"
+__version__ = "3.2.0"
 APP_NAME = "espgateway"
 CREDIT = "By Advik Kenjale"                                     # [AK-WM]
 NOTICE = "(c) 2026 Advik Kenjale. Free for non-commercial use, sharing and modification with credit. Commercial use needs written permission."  # [AK-WM]
@@ -1637,6 +1637,8 @@ class App(tk.Tk):
         self.after(30, self.pump)
         self.after(200, self.banner)
         threading.Thread(target=self.monitor, daemon=True).start()
+        self.want_conn, self._ports_seen = False, None
+        threading.Thread(target=self.port_watch, daemon=True).start()
 
     # ------------------------------------------------------------ menus ----
     def add(self, menu, label, fn, seq=None, acc=""):
@@ -1651,6 +1653,13 @@ class App(tk.Tk):
         mb.add_cascade(label="File", menu=m)
         self.add(m, "New file", lambda: self.new_tab(""), "<Control-n>", "Ctrl+N")
         self.add(m, "New sketch (Arduino C++)", self.new_sketch, "<Control-N>", "Ctrl+Shift+N")
+        ex = tk.Menu(m, tearoff=0)
+        m.add_cascade(label="Examples", menu=ex)
+        for group, items in EXAMPLES:
+            sub = tk.Menu(ex, tearoff=0)
+            ex.add_cascade(label=group, menu=sub)
+            for title, code in items:
+                sub.add_command(label=title, command=lambda c=code, g=group: self.open_example(c, g))
         self.add(m, "Open file…", self.open_dialog, "<Control-o>", "Ctrl+O")
         self.add(m, "Open project folder…", self.open_project_dialog, "<Control-O>", "Ctrl+Shift+O")
         self.recent_menu = tk.Menu(m, tearoff=0, postcommand=self.fill_recent)
@@ -1716,6 +1725,8 @@ class App(tk.Tk):
 
         m = tk.Menu(mb, tearoff=0)
         mb.add_cascade(label="View", menu=m)
+        self.add(m, "Circuit view (3D)…", self.open_circuit, "<Control-e>", "Ctrl+E")
+        m.add_separator()
         self.add(m, "Zoom in", lambda: self.zoom(1), "<Control-equal>", "Ctrl +")
         self.add(m, "Zoom out", lambda: self.zoom(-1), "<Control-minus>", "Ctrl -")
         self.add(m, "Toggle dark / light theme", self.toggle_theme)
@@ -1761,6 +1772,7 @@ class App(tk.Tk):
         self.chip_var = tk.StringVar(value=CHIPS[c0]["name"] if c0 in CHIPS else "auto")
         ttk.Combobox(tb, textvariable=self.chip_var, width=10, state="readonly",
                      values=list(self.chip_names)).pack(side="left")
+        ttk.Button(tb, text="🔌 Circuit", command=self.open_circuit).pack(side="left", padx=8)
         self.theme_btn = ttk.Button(tb, text="◐", width=3, command=self.toggle_theme)
         self.theme_btn.pack(side="right")
 
@@ -2375,8 +2387,28 @@ class App(tk.Tk):
     def cur_port(self):
         return self.ports.get(self.port_var.get())
 
+    def port_watch(self):
+        """Background: notice boards being plugged in/out (or re-appearing after a reset) without blocking the window."""
+        while True:
+            time.sleep(1.5)
+            try:
+                cur = frozenset(p.device for p in ser_mod().tools.list_ports.comports())
+            except Exception:
+                continue
+            if cur != self._ports_seen:
+                first, self._ports_seen = self._ports_seen is None, cur
+                if not first:
+                    self.ui(self.on_ports_changed, cur)
+
+    def on_ports_changed(self, cur):
+        self.refresh_ports()
+        if self.want_conn and not self.b.connected and self.cur_port() in cur and not self.proc and not self.busy:
+            self.log("↻ Board is back - reconnecting…")
+            self.toggle_connect()
+
     def toggle_connect(self):
         if self.b.connected:
+            self.want_conn = False  # the user disconnected on purpose: do not reconnect by itself
             return self.disconnect()
         dev = self.cur_port()
         if not dev:
@@ -2389,6 +2421,7 @@ class App(tk.Tk):
             hint = diagnose_best(str(e))
             return self.problem_text(str(e), "port") if hint else None
         self.cfg["last_port"] = dev
+        self.want_conn = True
         self.q.put(("conn", True, "Connected %s @ %s" % (dev, self.baud_var.get())))
         self.log("✔ Connected to %s" % dev)
 
@@ -2568,10 +2601,55 @@ class App(tk.Tk):
         self.log("✔ Sketch saved in %s  (chip: %s)" % (root, CHIPS[ck]["name"]))
         return True
 
+    def open_circuit(self):
+        """3D view of the board and everything connected to it."""
+        win = getattr(self, "circ", None)
+        if win is not None and win.winfo_exists():
+            win.deiconify()
+            win.lift()
+            return
+        self.circ = CircuitView(self)
+
+    def open_example(self, code, group):
+        tab = self.new_tab(code)
+        tab.set_lang("example.cpp" if group.startswith("Arduino") else "example.py")
+        self.log("ℹ Example opened. %s" % ("Press Upload to build and upload it." if group.startswith("Arduino")
+                                             else "Press Run (F5) to run it on the board."))
+
     def new_sketch(self):
         ck = self.chip() if self.chip() != "auto" else DEFAULT_CHIP
         tab = self.new_tab(new_main(ck))
         tab.set_lang("sketch.cpp")
+
+    def auto_libs(self):
+        """Sketch mode only: like the Arduino IDE, add libraries for the #includes the sketch uses."""
+        root = self.project
+        if not root or os.path.basename(os.path.dirname(root)) != "espgateway_sketches":
+            return
+        ini = os.path.join(root, "platformio.ini")
+        src = ""
+        for name in ("main.ino", "main.cpp"):
+            try:
+                with open(os.path.join(root, "src", name), encoding="utf-8", errors="replace") as f:
+                    src = f.read()
+                break
+            except OSError:
+                continue
+        specs = libs_for_source(src)
+        if not specs:
+            return
+        try:
+            with open(ini, encoding="utf-8", errors="replace") as f:
+                txt = f.read()
+            envs = ini_envs(txt)
+            env = self.env_var.get() if self.env_var.get() in envs else (envs[0] if envs else "")
+            new, added = apply_libs(txt, env, specs)
+            if added:
+                with open(ini, "w", encoding="utf-8", newline="\n") as f:
+                    f.write(new)
+                self.log("✔ Added libraries for this sketch: " + ", ".join(added))
+        except OSError as e:
+            self.log("❌ %s" % e)
 
     def pio_run(self, action, monitor=False):
         tab0 = self.cur_tab()
@@ -2587,6 +2665,7 @@ class App(tk.Tk):
                 self.install_pio()
             return
         self.save_all()
+        self.auto_libs()
         env, args = self.env_var.get(), ["run"]
         if env:
             args += ["-e", env]
@@ -3032,7 +3111,7 @@ class App(tk.Tk):
                     self.after(2500, lambda: None if self.b.connected else self.toggle_connect())
                 return
             # only the command (first word) and --options are renamed; file paths and offsets must stay untouched
-            args = [esp_name(a, major) if (k == 0 or a.startswith("--")) else a for k, a in enumerate(jobs[i])]
+            args = esp_args(jobs[i], major)
             cmd = esp_base(self.chip(), dev, ladder[bi], major) + args
             parser = EspProgress()
 
@@ -3071,10 +3150,13 @@ class App(tk.Tk):
         if not messagebox.askyesno("Install MicroPython", "Erase the whole flash and install the built-in MicroPython "
                                    "(ESP32-S3 SPIRAM_OCT build)?\n(All files on the board are lost.)"):
             return
-        import base64, zlib, tempfile
+        import base64, zlib, tempfile, hashlib
         path = os.path.join(tempfile.gettempdir(), "esp32s3_micropython.bin")
+        raw = zlib.decompress(base64.b64decode(FW_B64))
+        if hashlib.sha256(raw).hexdigest() != FW_SHA256:
+            return self.log("❌ The built-in firmware failed its integrity check, so nothing was flashed. Download espgateway.py again.")
         with open(path, "wb") as f:
-            f.write(zlib.decompress(base64.b64decode(FW_B64)))
+            f.write(raw)
 
         def cleanup():
             try:
@@ -3213,6 +3295,26 @@ class App(tk.Tk):
                     except OSError as e:
                         self.log("❌ %s" % e)
                 return
+            if kind == "lib" and self.project and self.is_pio and LIB_MAP.get(arg["header"]):
+                v = LIB_MAP[arg["header"]]
+                specs = [v] if isinstance(v, str) else list(v)
+                ini = os.path.join(self.project, "platformio.ini")
+                try:
+                    with open(ini, encoding="utf-8", errors="replace") as fh:
+                        txt = fh.read()
+                    envs = ini_envs(txt)
+                    env = self.env_var.get() if self.env_var.get() in envs else (envs[0] if envs else "")
+                    new, added = apply_libs(txt, env, specs)
+                    if not added:
+                        extra = "\n\n(%s is already in lib_deps.)" % ", ".join(specs)
+                    elif messagebox.askyesno("Add library", "Add %s to lib_deps of '%s' in platformio.ini?" % (", ".join(added), env)):
+                        with open(ini, "w", encoding="utf-8", newline="\n") as fh:
+                            fh.write(new)
+                        self.log("✔ Added library: " + ", ".join(added) + " - build again.")
+                        return
+                except OSError as e:
+                    self.log("❌ %s" % e)
+                continue
             if kind == "lib":
                 import webbrowser
                 webbrowser.open("https://registry.platformio.org/search?q=header%%3A%s" % arg["header"])
@@ -17461,6 +17563,1005 @@ WvwCBvmZ5XaGLxOstx9rvSkc4MSxwttOLPszeP5tjAdZlwf3Fbbk/bk8tCAki4gyZ1NVeG+Zz/w7dWsd
 """
 
 
+# ================================================================ libraries · examples · self-test ==
+# [AK-WM] espgateway - Advik Kenjale
+FW_SHA256 = "ab24eadfe3ef0e6ee38834d730e648def7cd82f3fa51ee0bbc59c29a6e1bd176"  # checked before every flash
+
+# header -> PlatformIO registry name(s). Built-in Arduino-ESP32 libraries (WiFi, Wire, SPI ...) need nothing.
+LIB_MAP = {
+    "Adafruit_NeoPixel.h": "adafruit/Adafruit NeoPixel",
+    "Adafruit_GFX.h": "adafruit/Adafruit GFX Library",
+    "Adafruit_SSD1306.h": "adafruit/Adafruit SSD1306",
+    "Adafruit_Sensor.h": "adafruit/Adafruit Unified Sensor",
+    "Adafruit_BME280.h": "adafruit/Adafruit BME280 Library",
+    "Adafruit_BMP280.h": "adafruit/Adafruit BMP280 Library",
+    "Adafruit_MPU6050.h": "adafruit/Adafruit MPU6050",
+    "Adafruit_ST7735.h": "adafruit/Adafruit ST7735 and ST7789 Library",
+    "Adafruit_ILI9341.h": "adafruit/Adafruit ILI9341",
+    "Adafruit_PWMServoDriver.h": "adafruit/Adafruit PWM Servo Driver Library",
+    "RTClib.h": "adafruit/RTClib",
+    "DHT.h": "adafruit/DHT sensor library",
+    "PubSubClient.h": "knolleary/PubSubClient",
+    "ArduinoJson.h": "bblanchon/ArduinoJson",
+    "FastLED.h": "fastled/FastLED",
+    "TFT_eSPI.h": "bodmer/TFT_eSPI",
+    "U8g2lib.h": "olikraus/U8g2",
+    "OneWire.h": "paulstoffregen/OneWire",
+    "DallasTemperature.h": "milesburton/DallasTemperature",
+    "LiquidCrystal_I2C.h": "marcoschwartz/LiquidCrystal_I2C",
+    "WiFiManager.h": "tzapu/WiFiManager",
+    "ESP32Servo.h": "madhephaestus/ESP32Servo",
+    "AsyncTCP.h": "ESP32Async/AsyncTCP",
+    "ESPAsyncWebServer.h": ["ESP32Async/AsyncTCP", "ESP32Async/ESPAsyncWebServer"],
+    "NTPClient.h": "arduino-libraries/NTPClient",
+    "TinyGPSPlus.h": "mikalhart/TinyGPSPlus",
+    "ElegantOTA.h": "ayushsharma82/ElegantOTA",
+    "WebSocketsServer.h": "links2004/WebSockets",
+    "WebSocketsClient.h": "links2004/WebSockets",
+    "LoRa.h": "sandeepmistry/LoRa",
+    "ESP32Time.h": "fbiego/ESP32Time",
+    "HX711.h": "bogde/HX711",
+    "IRremote.h": "z3t0/IRremote",
+    "MFRC522.h": "miguelbalboa/MFRC522",
+}
+INC_RX = re.compile(r'^\s*#\s*include\s*[<"]([^>"]+)[>"]', re.M)
+
+
+def libs_for_source(src):
+    """Registry names for every known third-party #include in `src` (pure)."""
+    out = []
+    for h in INC_RX.findall(src or ""):
+        v = LIB_MAP.get(h) or LIB_MAP.get(os.path.basename(h))
+        for spec in ([v] if isinstance(v, str) else (v or [])):
+            if spec not in out:
+                out.append(spec)
+    return out
+
+
+def apply_libs(ini_text, env, specs):
+    """Add missing libraries to lib_deps of `env`. Returns (new_text, [added]) - unchanged if nothing to add (pure)."""
+    t, added = ini_text, []
+    for sp in specs:
+        n = ini_add_item(t, env, "lib_deps", sp)
+        if n is None:
+            return ini_text, []
+        if n != t:
+            added.append(sp)
+            t = n
+    return t, added
+
+
+def esp_args(job, major):
+    """Rename only the esptool command and --options for esptool 5; paths/offsets stay exactly as given (pure)."""
+    return [esp_name(a, major) if (k == 0 or a.startswith("--")) else a for k, a in enumerate(job)]
+
+
+EXAMPLES = [
+    ("Arduino C++", [
+        ("Wi-Fi scanner", r"""#include <WiFi.h>
+
+void setup() {
+  Serial.begin(115200);
+  WiFi.mode(WIFI_STA);
+  WiFi.disconnect();
+  delay(100);
+}
+
+void loop() {
+  Serial.println("Scanning...");
+  int n = WiFi.scanNetworks();
+  if (n <= 0) {
+    Serial.println("No networks found");
+  } else {
+    for (int i = 0; i < n; i++) {
+      Serial.printf("%2d  %-32s  %4d dBm  ch %d\n", i + 1, WiFi.SSID(i).c_str(), WiFi.RSSI(i), WiFi.channel(i));
+    }
+  }
+  WiFi.scanDelete();
+  delay(5000);
+}
+"""),
+        ("Wi-Fi access point + web page", r"""#include <WiFi.h>
+#include <WebServer.h>
+
+const char* AP_SSID = "espgateway";
+const char* AP_PASS = "12345678";   // at least 8 characters, or NULL for an open network
+
+WebServer server(80);
+
+void handleRoot() {
+  String page = "<h1>Hello from ESP32!</h1><p>Uptime: ";
+  page += String(millis() / 1000);
+  page += " s</p>";
+  server.send(200, "text/html", page);
+}
+
+void setup() {
+  Serial.begin(115200);
+  WiFi.mode(WIFI_AP);
+  WiFi.softAP(AP_SSID, AP_PASS);
+  Serial.println("Join the Wi-Fi network and open this address:");
+  Serial.println(WiFi.softAPIP());
+  server.on("/", handleRoot);
+  server.begin();
+}
+
+void loop() {
+  server.handleClient();
+}
+"""),
+        ("I2C scanner", r"""#include <Wire.h>
+
+void setup() {
+  Serial.begin(115200);
+  Wire.begin();   // default pins; use Wire.begin(SDA, SCL) to choose your own
+}
+
+void loop() {
+  int found = 0;
+  for (uint8_t addr = 1; addr < 127; addr++) {
+    Wire.beginTransmission(addr);
+    if (Wire.endTransmission() == 0) {
+      Serial.printf("Found device at 0x%02X\n", addr);
+      found++;
+    }
+  }
+  if (!found) Serial.println("No I2C devices found");
+  delay(3000);
+}
+"""),
+        ("Chip, flash and PSRAM info", r"""void setup() {
+  Serial.begin(115200);
+  delay(1000);
+  Serial.printf("Chip: %s rev %d, %d core(s) @ %d MHz\n", ESP.getChipModel(), ESP.getChipRevision(), ESP.getChipCores(), ESP.getCpuFreqMHz());
+  Serial.printf("Flash: %u bytes\n", ESP.getFlashChipSize());
+  Serial.printf("Heap free: %u / %u bytes\n", ESP.getFreeHeap(), ESP.getHeapSize());
+  Serial.printf("PSRAM: %s, %u bytes (free %u)\n", psramFound() ? "yes" : "no", ESP.getPsramSize(), ESP.getFreePsram());
+}
+
+void loop() {}
+"""),
+        ("Serial echo", r"""void setup() {
+  Serial.begin(115200);
+  Serial.println("Type something and press Send:");
+}
+
+void loop() {
+  while (Serial.available()) {
+    Serial.write(Serial.read());
+  }
+}
+"""),
+    ]),
+    ("MicroPython", [
+        ("Blink the onboard RGB LED (S3)", r"""import time
+import neopixel
+from machine import Pin
+
+# Onboard RGB LED: GPIO48 on DevKitC-1 v1.0, GPIO38 on v1.1 - change it if nothing lights up
+np = neopixel.NeoPixel(Pin(48), 1)
+
+while True:
+    for colour in ((40, 0, 0), (0, 40, 0), (0, 0, 40)):
+        np[0] = colour
+        np.write()
+        time.sleep(0.4)
+"""),
+        ("Wi-Fi scanner", r"""import network
+
+wlan = network.WLAN(network.STA_IF)
+wlan.active(True)
+for ssid, bssid, channel, rssi, auth, hidden in wlan.scan():
+    print("%-32s ch %2d  %4d dBm" % (ssid.decode(), channel, rssi))
+"""),
+        ("Wi-Fi access point", r"""import network
+
+ap = network.WLAN(network.AP_IF)
+ap.active(True)
+ap.config(essid="espgateway", password="12345678", authmode=network.AUTH_WPA_WPA2_PSK)
+print("Access point ready:", ap.ifconfig())
+"""),
+        ("I2C scanner", r"""from machine import I2C, Pin
+
+i2c = I2C(0, scl=Pin(9), sda=Pin(8))   # change the pins to match your wiring
+print("I2C devices:", [hex(a) for a in i2c.scan()])
+"""),
+        ("Memory info", r"""import gc
+import micropython
+
+gc.collect()
+print("Free heap:", gc.mem_free(), "bytes")
+micropython.mem_info()
+"""),
+    ]),
+]
+
+
+def selftest():
+    """`python espgateway.py --selftest` - checks that the file itself is intact. Exit code 0 = all good."""
+    import zlib, base64, hashlib, tempfile
+    res = []
+
+    def check(name, fn):
+        try:
+            ok = bool(fn())
+        except Exception as e:
+            ok, name = False, "%s (%s: %s)" % (name, type(e).__name__, e)
+        res.append((name, ok))
+    check("author credit and notice intact", credit_ok)
+    check("embedded MicroPython firmware matches its checksum",
+          lambda: hashlib.sha256(zlib.decompress(base64.b64decode(FW_B64))).hexdigest() == FW_SHA256)
+    check("esptool 5 renaming leaves file paths alone",
+          lambda: esp_args(["write_flash", "-z", "0x0", "/tmp/my_fw/a_b.bin"], 5) == ["write-flash", "-z", "0x0", "/tmp/my_fw/a_b.bin"])
+    check("error doctor knows the common failures",
+          lambda: all((diagnose_best(t) or Diag("", "", "", "")).id == i for t, i in (
+              ("invalid header: 0xffffffff", "empty_flash"), ("Failed to connect to ESP32-S3", "connect_fail"),
+              ("could not open port 'COM7': FileNotFoundError(2, 'x')", "port_gone"),
+              ("InvalidProjectConfError: Invalid 'x/platformio.ini'", "invalid_ini"))))
+    check("libraries are detected from #include lines",
+          lambda: libs_for_source('#include <Adafruit_NeoPixel.h>\n#include <WiFi.h>\n') == ["adafruit/Adafruit NeoPixel"])
+    check("platformio.ini library editing is idempotent", lambda: (
+        lambda a: a[1] == ["adafruit/Adafruit NeoPixel"] and apply_libs(a[0], "e", ["adafruit/Adafruit NeoPixel"])[1] == [])(
+        apply_libs("[env:e]\nboard = x\n", "e", ["adafruit/Adafruit NeoPixel"])))
+
+    def uploads():
+        tmp = tempfile.mkdtemp()
+        items = [(tmp + "/a/b.txt", b"hi\n" * 900), (tmp + "/bin", bytes(range(256)) * 20)]
+        ns = {}
+        for code, _ in put_plan(items, max_code=3000):
+            exec(code, ns)
+        return all(open(p, "rb").read() == d for p, d in items)
+    check("file upload scripts reproduce files byte for byte", uploads)
+    check("every MicroPython example is valid Python", lambda: all(
+        compile(code, t, "exec") for g, items in EXAMPLES if g == "MicroPython" for t, code in items))
+    check("examples are present", lambda: sum(len(i) for _, i in EXAMPLES) >= 8)
+    check("circuit view: real header sizes (S3 22+22, ESP32 15+15)",
+          lambda: [len(r) for _, r in BOARDS["esp32s3_devkitc1"]["rows"]] == [22, 22] and [len(r) for _, r in BOARDS["esp32_devkit_v1"]["rows"]] == [15, 15])
+    sample = "#include <Adafruit_SSD1306.h>\n#define LED_PIN 4\nvoid setup(){ Wire.begin(8, 9); pinMode(LED_PIN, OUTPUT); }"
+    check("circuit view: parts detected from code",
+          lambda: {p["type"] for p in detect_circuit(sample, "cpp", "esp32s3_devkitc1")} == {"oled", "led"})
+    check("circuit view: reserved pins and double use are flagged", lambda: len(check_circuit("esp32s3_devkitc1", [
+        dict(type="led", name="a", pins={"SIG": 35}), dict(type="led", name="b", pins={"SIG": 4}), dict(type="buzzer", name="c", pins={"SIG": 4})])) >= 2)
+
+    def renders():
+        sc = CircuitScene("esp32s3_devkitc1", detect_circuit(sample, "cpp", "esp32s3_devkitc1"))
+        return all(len(render_prims(sc, y, p, 900, 600, 1.0, (0, 0))[0]) > 50 for y in (-0.45, 1.5, 3.0) for p in (0.95, 0.2, -0.8))
+    check("circuit view: 3D scene renders from every side", renders)
+    width = max(len(n) for n, _ in res)
+    for n, ok in res:
+        print("%s  %s" % ("PASS" if ok else "FAIL", n.ljust(width)))
+    bad = [n for n, ok in res if not ok]
+    print("\n%d/%d checks passed" % (len(res) - len(bad), len(res)))
+    return 1 if bad else 0
+
+
+# ============================================================================ circuit model (pure logic) ==
+# [AK-WM] espgateway - Advik Kenjale
+def _parse_row(spec):
+    out = []
+    for tok in spec.split():
+        if ":" in tok:
+            nm, g = tok.split(":")
+            out.append((nm, "gpio", int(g)))
+        elif tok == "3V3":
+            out.append(("3V3", "3v3", None))
+        elif tok in ("5V", "VIN"):
+            out.append((tok, "5v", None))
+        elif tok == "GND":
+            out.append(("GND", "gnd", None))
+        elif tok in ("RST", "EN"):
+            out.append((tok, "rst", None))
+        else:
+            out.append((tok, "gpio", int(tok)))
+    return out
+
+
+_N_S3 = {0: ("warn", "Strapping pin / BOOT button: keep it high while resetting"),
+         3: ("warn", "Strapping pin (JTAG source)"), 45: ("warn", "Strapping pin (flash voltage): leave alone"),
+         46: ("warn", "Strapping pin (boot messages): leave alone"),
+         19: ("warn", "USB D- (native USB port)"), 20: ("warn", "USB D+ (native USB port)"),
+         43: ("info", "UART0 TX (serial monitor)"), 44: ("info", "UART0 RX (serial monitor)"),
+         48: ("info", "Onboard RGB LED on DevKitC-1 v1.0"), 38: ("info", "Onboard RGB LED on DevKitC-1 v1.1")}
+for _g in range(26, 38):
+    _N_S3[_g] = ("bad", "Used by the flash / octal PSRAM of N16R8 modules: do not use")
+_N_ESP32 = {0: ("warn", "Strapping pin / BOOT button"), 2: ("warn", "Strapping pin, onboard LED on many boards"),
+            5: ("warn", "Strapping pin (outputs PWM at boot)"), 12: ("warn", "Strapping pin: must be LOW at boot"),
+            15: ("warn", "Strapping pin (boot log)"), 1: ("info", "UART0 TX (serial monitor)"),
+            3: ("info", "UART0 RX (serial monitor)"), 21: ("info", "Default I2C SDA"), 22: ("info", "Default I2C SCL"),
+            34: ("info", "Input only"), 35: ("info", "Input only"), 36: ("info", "Input only"), 39: ("info", "Input only")}
+for _g in range(6, 12):
+    _N_ESP32[_g] = ("bad", "Connected to the on-board flash: do not use")
+
+_GENERIC_GPIO = {"esp32c3": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 18, 19, 20, 21],
+                 "esp32c6": list(range(0, 24)), "esp32s2": list(range(0, 22)), "esp32h2": [0, 1, 2, 3, 4, 5, 8, 9, 10, 11, 12, 13, 14, 22, 25, 26, 27],
+                 "esp32c2": list(range(0, 21)), "esp8266": [0, 2, 4, 5, 12, 13, 14, 15, 16]}
+
+BOARDS = {
+    "esp32s3_devkitc1": dict(
+        name="ESP32-S3-DevKitC-1 (N16R8, 44 pins)", chip="esp32s3", exact=True, size=(69.6, 25.4), gap=22.86,
+        rows=(("J1", _parse_row("3V3 3V3 RST 4 5 6 7 15 16 17 18 8 3 46 9 10 11 12 13 14 5V GND")),
+              ("J3", _parse_row("GND TX:43 RX:44 1 2 42 41 40 39 38 37 36 35 0 45 48 47 21 20 19 GND GND"))),
+        i2c=(8, 9), rgb=(48, 38), notes=_N_S3, input_only=set(), usb=2, module=(25.5, 18.0)),
+    "esp32_devkit_v1": dict(
+        name="ESP32 DevKit V1 (30 pins, DOIT)", chip="esp32", exact=True, size=(51.5, 28.5), gap=25.4,
+        rows=(("left", _parse_row("EN VP:36 VN:39 34 35 32 33 25 26 27 14 12 13 GND VIN")),
+              ("right", _parse_row("23 22 TX0:1 RX0:3 21 19 18 5 TX2:17 RX2:16 4 2 15 GND 3V3"))),
+        i2c=(21, 22), rgb=(), notes=_N_ESP32, input_only={34, 35, 36, 39}, usb=1, module=(25.5, 18.0)),
+}
+for _k, _g in _GENERIC_GPIO.items():
+    _h = (len(_g) + 1) // 2
+    BOARDS["generic_" + _k] = dict(
+        name="Generic %s board (approximate pins)" % _k.replace("esp", "ESP").upper().replace("ESP32", "ESP32-"), chip=_k, exact=False,
+        size=(2.54 * (_h + 2) + 12, 25.4), gap=22.86,
+        rows=(("A", _parse_row("5V GND " + " ".join(str(x) for x in _g[:_h]))),
+              ("B", _parse_row("3V3 GND " + " ".join(str(x) for x in _g[_h:])))),
+        i2c=(8, 9) if _k in ("esp32c3", "esp32c6", "esp32s2") else (4, 5), rgb=(), notes={}, input_only=set(), usb=1, module=(20.0, 16.0))
+
+PART_TYPES = {
+    "led": dict(label="LED (+ resistor)", size=(6, 10, 6), color="#e53935", roles=[("SIG", "out")], power=("gnd",)),
+    "button": dict(label="Push button", size=(12, 5, 12), color="#455a64", roles=[("SIG", "in")], power=("gnd",)),
+    "pot": dict(label="Potentiometer", size=(14, 12, 14), color="#1e88e5", roles=[("WIPER", "analog")], power=("3v3", "gnd")),
+    "analog": dict(label="Analog sensor (LDR, MQ...)", size=(14, 6, 10), color="#8e24aa", roles=[("AOUT", "analog")], power=("3v3", "gnd")),
+    "buzzer": dict(label="Buzzer", size=(12, 9, 12), color="#212121", roles=[("SIG", "out")], power=("gnd",)),
+    "relay": dict(label="Relay module", size=(26, 16, 20), color="#1565c0", roles=[("IN", "out")], power=("5v", "gnd")),
+    "servo": dict(label="Servo", size=(22, 22, 12), color="#1976d2", roles=[("SIG", "pwm")], power=("5v", "gnd")),
+    "neopixel": dict(label="NeoPixel / WS2812", size=(30, 3, 8), color="#fdd835", roles=[("DIN", "out")], power=("5v", "gnd")),
+    "dht": dict(label="DHT11 / DHT22", size=(15, 20, 8), color="#4fc3f7", roles=[("DATA", "io")], power=("3v3", "gnd")),
+    "ds18b20": dict(label="DS18B20 (1-Wire)", size=(5, 12, 5), color="#37474f", roles=[("DATA", "io")], power=("3v3", "gnd")),
+    "hcsr04": dict(label="HC-SR04 ultrasonic", size=(45, 20, 18), color="#1e88e5", roles=[("TRIG", "out"), ("ECHO", "in")], power=("5v", "gnd")),
+    "pir": dict(label="PIR motion sensor", size=(32, 24, 24), color="#eceff1", roles=[("OUT", "in")], power=("5v", "gnd")),
+    "oled": dict(label="OLED display (I2C)", size=(28, 4, 28), color="#263238", roles=[("SDA", "bus"), ("SCL", "bus")], power=("3v3", "gnd")),
+    "i2c": dict(label="I2C sensor / module", size=(18, 3, 14), color="#43a047", roles=[("SDA", "bus"), ("SCL", "bus")], power=("3v3", "gnd")),
+    "uart": dict(label="UART device (GPS...)", size=(24, 4, 18), color="#6d4c41", roles=[("ESP_RX", "in"), ("ESP_TX", "out")], power=("3v3", "gnd")),
+    "generic": dict(label="Generic part", size=(16, 6, 12), color="#78909c", roles=[("SIG", "io")], power=("3v3", "gnd")),
+}
+ROLE_COLOR = {"SDA": "#2979ff", "SCL": "#ffd600", "TRIG": "#00e676", "ECHO": "#ff9100", "ESP_RX": "#18ffff", "ESP_TX": "#e040fb"}
+RAIL_COLOR = {"3v3": "#ff5252", "5v": "#ff9100", "gnd": "#9e9e9e"}
+SIG_COLORS = ["#00e676", "#e040fb", "#18ffff", "#ffea00", "#ff80ab", "#69f0ae"]
+
+
+def board_gpios(key):
+    return sorted({g for _, row in BOARDS[key]["rows"] for _, k, g in row if k == "gpio"})
+
+
+def default_board_for_chip(chip):
+    return {"esp32s3": "esp32s3_devkitc1", "esp32": "esp32_devkit_v1"}.get(chip) or (
+        "generic_" + chip if "generic_" + chip in BOARDS else "esp32s3_devkitc1")
+
+
+# ---------------------------------------------------------------- detect connections from source code ----
+_CONST_C = re.compile(r"^\s*(?:#define\s+(\w+)\s+(\d+)\b|(?:static\s+)?(?:const(?:expr)?\s+)?(?:int|uint8_t|byte|gpio_num_t|unsigned\s+int|short|long)\s+(\w+)\s*=\s*(?:GPIO_NUM_)?(\d+)\s*;)", re.M)
+_CONST_PY = re.compile(r"^([A-Za-z_]\w*)\s*=\s*(\d+)\s*(?:#.*)?$", re.M)
+_HINTS = [("trig", "hcsr04"), ("echo", "hcsr04"), ("servo", "servo"), ("relay", "relay"), ("buzz", "buzzer"), ("speaker", "buzzer"),
+          ("pir", "pir"), ("dht", "dht"), ("ldr", "analog"), ("pot", "pot"), ("btn", "button"), ("button", "button"),
+          ("switch", "button"), ("led", "led"), ("neo", "neopixel"), ("strip", "neopixel")]
+_KIND_OK = {"out": {"led", "relay", "buzzer", "servo", "neopixel", "hcsr04", "generic"},
+            "in": {"button", "pir", "hcsr04", "generic"}, "analog": {"pot", "analog", "generic"}}
+_I2C_LIBS = [("oled", r"Adafruit_SSD1306|U8g2lib|SSD1306|SH1106|ssd1306"), ("i2c", r"LiquidCrystal_I2C|Adafruit_BME280|Adafruit_BMP280|Adafruit_MPU6050|MPU6050|RTClib|Adafruit_ADS1X15|BH1750|VL53L0X|Adafruit_INA219|Adafruit_AHTX0|Adafruit_SHT31|bme280|bmp280|mpu6050")]
+
+
+def _consts(src, lang):
+    d = {}
+    if lang == "python":
+        for n, v in _CONST_PY.findall(src):
+            d[n] = int(v)
+    else:
+        for m in _CONST_C.finditer(src):
+            d[m.group(1) or m.group(3)] = int(m.group(2) or m.group(4))
+    return d
+
+
+def _pin(tok, consts):
+    tok = (tok or "").strip()
+    m = re.fullmatch(r"(?:GPIO_NUM_|GPIO|IO)?(\d+)", tok)
+    return int(m.group(1)) if m else consts.get(tok)
+
+
+def detect_circuit(src, lang, board_key):
+    """Guess which parts the program expects on which pins. lang: 'cpp' or 'python'. Pure; returns [{type,name,pins}]."""
+    b = BOARDS[board_key]
+    consts, parts, seen, used = _consts(src, lang), [], set(), set()
+    py = lang == "python"
+    trig = {}
+
+    def add(typ, name, pins):
+        pins = {k: v for k, v in pins.items() if v is not None}
+        key = (typ, tuple(sorted(pins.items())))
+        if key in seen or not pins:
+            return
+        seen.add(key)
+        parts.append(dict(type=typ, name=name, pins=pins))
+        used.update(v for k, v in pins.items() if k not in ("SDA", "SCL"))
+
+    def hint(tok, kind, default):
+        nm = tok.strip().lower()
+        for frag, typ in _HINTS:
+            if frag in nm and typ in _KIND_OK.get(kind, {default}):
+                return typ
+        return default
+
+    def label(tok, pin):
+        return tok.strip() if not re.fullmatch(r"\d+", tok.strip()) else "GPIO%d" % pin
+    # I2C bus + devices
+    sda_scl = None
+    m = (re.search(r"scl\s*=\s*Pin\(\s*(\w+)\s*\).*?sda\s*=\s*Pin\(\s*(\w+)", src, re.S) if py else None)
+    if m:
+        sda_scl = (_pin(m.group(2), consts), _pin(m.group(1), consts))
+    m = (re.search(r"sda\s*=\s*Pin\(\s*(\w+)\s*\).*?scl\s*=\s*Pin\(\s*(\w+)", src, re.S) if py and not sda_scl else None)
+    if m:
+        sda_scl = (_pin(m.group(1), consts), _pin(m.group(2), consts))
+    m = re.search(r"Wire\.begin\(\s*(\w+)\s*,\s*(\w+)", src) if not py else None
+    if m:
+        sda_scl = (_pin(m.group(1), consts), _pin(m.group(2), consts))
+    libs = [(t, re.search(rx, src)) for t, rx in _I2C_LIBS]
+    dev = next(((t, mm.group(0)) for t, mm in libs if mm), None)
+    if py and re.search(r"SSD1306_I2C|ssd1306", src):
+        dev = ("oled", "SSD1306")
+    if dev or sda_scl:
+        sda, scl = sda_scl if sda_scl and None not in sda_scl else b["i2c"]
+        add(dev[0] if dev else "i2c", (dev[1] if dev else "I2C device"), {"SDA": sda, "SCL": scl})
+    # servo / NeoPixel / FastLED / DHT / 1-Wire / UART
+    if py:
+        pats = [(r"NeoPixel\(\s*Pin\(\s*(\w+)\s*\)", "neopixel", "NeoPixel"), (r"DHT(?:11|22)\(\s*Pin\(\s*(\w+)", "dht", "DHT"),
+                (r"OneWire\(\s*Pin\(\s*(\w+)", "ds18b20", "DS18B20")]
+    else:
+        pats = [(r"Adafruit_NeoPixel\s+\w+\s*\(\s*\w+\s*,\s*(\w+)", "neopixel", "NeoPixel"), (r"FastLED\.addLeds\s*<\s*\w+\s*,\s*(\w+)", "neopixel", "FastLED"),
+                (r"neopixelWrite\(\s*(\w+)", "neopixel", "NeoPixel"), (r"\bDHT\s+\w+\s*\(\s*(\w+)", "dht", "DHT"),
+                (r"OneWire\s+\w+\s*\(\s*(\w+)", "ds18b20", "DS18B20"),
+                (r"\w+\.attach\(\s*(\w+)", "servo", "Servo")]
+    for rx, typ, nm in pats:
+        for mm in re.finditer(rx, src):
+            tok = mm.group(1)
+            p = _pin(tok, consts)
+            if p is None:
+                continue
+            if typ == "neopixel" and p in b["rgb"] and ("RGB_BUILTIN" in src or "neopixelWrite" in src or py or re.search(r"NeoPixel\s+\w+\s*\(\s*1\s*,", src)):
+                continue  # the onboard LED needs no wiring
+            if typ == "servo" and not re.search(r"Servo", src):
+                continue
+            add(typ, label(tok, p) if not re.fullmatch(r"\d+", tok) else nm, {PART_TYPES[typ]["roles"][0][0]: p})
+    if not py:
+        for mm in re.finditer(r"Serial[12]\.begin\(\s*[^,()]+,\s*[^,()]+,\s*(\w+)\s*,\s*(\w+)\s*\)", src):
+            add("uart", "UART device", {"ESP_RX": _pin(mm.group(1), consts), "ESP_TX": _pin(mm.group(2), consts)})
+    # generic pins
+    gen = ([(r"Pin\(\s*(\w+)\s*,\s*Pin\.OUT", "out"), (r"Pin\(\s*(\w+)\s*,\s*Pin\.IN", "in"), (r"ADC\(\s*Pin\(\s*(\w+)", "analog"),
+            (r"PWM\(\s*Pin\(\s*(\w+)", "out")] if py else
+           [(r"pinMode\(\s*(\w+)\s*,\s*OUTPUT", "out"), (r"pinMode\(\s*(\w+)\s*,\s*INPUT", "in"), (r"analogRead\(\s*(\w+)", "analog"),
+            (r"ledcAttach(?:Pin)?\(\s*(\w+)", "out")])
+    for rx, kind in gen:
+        for mm in re.finditer(rx, src):
+            tok = mm.group(1)
+            p = _pin(tok, consts)
+            if p is None or p in used:
+                continue
+            typ = hint(tok, kind, {"out": "led", "in": "button", "analog": "analog"}[kind])
+            nm = label(tok, p)
+            if typ == "hcsr04":
+                trig["ECHO" if "echo" in tok.lower() else "TRIG"] = p
+                used.add(p)
+                continue
+            add(typ, nm, {PART_TYPES[typ]["roles"][0][0]: p})
+    if trig:
+        add("hcsr04", "HC-SR04", trig)
+    return parts
+
+
+def check_circuit(board_key, parts):
+    """List of (severity, text, gpio). severity: bad / warn / info."""
+    b, out, uses = BOARDS[board_key], [], {}
+    valid = set(board_gpios(board_key))
+    for p in parts:
+        for role, kind in PART_TYPES[p["type"]]["roles"]:
+            g = p["pins"].get(role)
+            if g is None:
+                out.append(("warn", "%s: pin for %s not chosen" % (p["name"], role), None))
+                continue
+            uses.setdefault(g, []).append((p, role, kind))
+    for g, lst in sorted(uses.items()):
+        who = ", ".join("%s/%s" % (p["name"], r) for p, r, _ in lst)
+        if valid and g not in valid:
+            out.append(("bad", "GPIO%d is not on this board's headers (%s)" % (g, who), g))
+        note = b["notes"].get(g)
+        if note and note[0] in ("bad", "warn"):
+            out.append((note[0], "GPIO%d: %s (%s)" % (g, note[1], who), g))
+        bus = {r for _, r, k in lst if k == "bus"}
+        if len(lst) > 1 and not (len(bus) == 1 and all(k == "bus" for _, _, k in lst)):
+            out.append(("bad", "GPIO%d is used twice: %s" % (g, who), g))
+        if g in b["input_only"] and any(k in ("out", "pwm") for _, _, k in lst):
+            out.append(("bad", "GPIO%d is input-only but %s needs an output" % (g, who), g))
+    return out
+
+
+def wiring_text(board_key, parts):
+    b = BOARDS[board_key]
+    where = {}
+    for rname, row in b["rows"]:
+        for i, (nm, k, g) in enumerate(row):
+            if g is not None:
+                where[g] = "%s pin %d" % (rname, i + 1)
+    lines = ["Board: " + b["name"], ""]
+    for p in parts:
+        t = PART_TYPES[p["type"]]
+        lines.append("%s  (%s)" % (p["name"], t["label"]))
+        for role, _ in t["roles"]:
+            g = p["pins"].get(role)
+            lines.append("    %-8s -> %s" % (role, ("GPIO%d  [%s]" % (g, where.get(g, "?"))) if g is not None else "(not set)"))
+        for rail in t["power"]:
+            lines.append("    %-8s -> %s" % ({"3v3": "VCC 3V3", "5v": "VCC 5V", "gnd": "GND"}[rail], {"3v3": "3V3", "5v": "5V", "gnd": "GND"}[rail]))
+        lines.append("")
+    return "\n".join(lines).rstrip() + "\n"
+
+
+# --------------------------------------------------------------------------------- 3D geometry ----
+def _box(cx, cy, cz, sx, sy, sz, color, bottom=False, bias=0.0):
+    x0, x1, y0, y1, z0, z1 = cx - sx / 2, cx + sx / 2, cy - sy / 2, cy + sy / 2, cz - sz / 2, cz + sz / 2
+    f = [((0, 1, 0), [(x0, y1, z0), (x1, y1, z0), (x1, y1, z1), (x0, y1, z1)], color, bias),
+         ((1, 0, 0), [(x1, y0, z0), (x1, y1, z0), (x1, y1, z1), (x1, y0, z1)], color, bias),
+         ((-1, 0, 0), [(x0, y0, z0), (x0, y1, z0), (x0, y1, z1), (x0, y0, z1)], color, bias),
+         ((0, 0, 1), [(x0, y0, z1), (x1, y0, z1), (x1, y1, z1), (x0, y1, z1)], color, bias),
+         ((0, 0, -1), [(x0, y0, z0), (x1, y0, z0), (x1, y1, z0), (x0, y1, z0)], color, bias)]
+    if bottom:
+        f.append(((0, -1, 0), [(x0, y0, z0), (x1, y0, z0), (x1, y0, z1), (x0, y0, z1)], color, bias))
+    return f
+
+
+def pin_positions(board_key):
+    """[(row_name, index, label, kind, gpio, (x, y, z))]. Row 0 is at +z, row 1 at -z; x runs from the antenna end (+) to the USB end (-)."""
+    b, out = BOARDS[board_key], []
+    for r, (rname, row) in enumerate(b["rows"]):
+        n, z = len(row), (b["gap"] / 2) * (1 if r == 0 else -1)
+        for i, (nm, k, g) in enumerate(row):
+            out.append((rname, i, nm, k, g, ((n - 1) * 2.54 / 2 - i * 2.54 + (4 if b["exact"] else 0), 3.2, z)))
+    return out
+
+
+def board_faces(board_key):
+    b = BOARDS[board_key]
+    L, W = b["size"]
+    f = _box(0, -0.8, 0, L, 1.6, W, "#0b6b3a", bottom=True)
+    ml, mw = b["module"]
+    f += _box(L / 2 - ml / 2 - 0.5 - 6, 1.6, 0, ml - 6, 3.0, mw, "#9aa0a6")          # metal shield
+    f += _box(L / 2 - 3.5, 0.15, 0, 6, 0.3, mw, "#1b5e20", bias=0.4)                   # antenna area
+    for k in range(b["usb"]):
+        z = 0 if b["usb"] == 1 else (-6.5 if k == 0 else 6.5)
+        f += _box(-L / 2 + 3.5, 1.6, z, 8.5, 3.2, 8.5, "#b0bec5")
+    for z, col in ((W / 2 - 4.5, "#212121"), (W / 2 - 4.5 - 7.5, "#212121")):
+        f += _box(-L / 2 + 14, 1.0, z if b["usb"] == 2 else z - 4, 4, 2.0, 4, col)       # BOOT / RESET buttons
+    for r, (rname, row) in enumerate(b["rows"]):
+        n, z = len(row), (b["gap"] / 2) * (1 if r == 0 else -1)
+        cx = (4 if b["exact"] else 0)
+        f += _box(cx, 1.25, z, n * 2.54, 2.5, 2.54, "#212121")
+    return f
+
+
+class CircuitScene:
+    """All static + per-part 3D data for the viewer: faces, wires, labels, terminals."""
+
+    def __init__(self, board_key, parts, sel=None):
+        self.key, self.parts = board_key, parts
+        b = BOARDS[board_key]
+        self.pins = pin_positions(board_key)
+        self.faces = board_faces(board_key)
+        self.labels, self.wires, self.pinstate = [], [], {}
+        gp = {g: pos for _, _, _, _, g, pos in self.pins if g is not None}
+        rails = {k: [(pos, rname) for rname, _, _, kk, _, pos in self.pins if kk == k] for k in ("3v3", "5v", "gnd")}
+        problems = {g for s, _, g in check_circuit(board_key, parts) if g is not None and s == "bad"}
+        used_rail = {}
+        lay = {1: [-70.0, 0, 0.0, 0.0], -1: [-70.0, 0, 0.0, 0.0]}   # per side: [x cursor, -, row offset, row depth]
+        W = b["gap"]
+        info = []
+        for idx, p in enumerate(parts):
+            roles0 = PART_TYPES[p["type"]]["roles"]
+            gpos0 = [gp[p["pins"][r]] for r, _ in roles0 if p["pins"].get(r) in gp]
+            info.append((1 if (not gpos0 or sum(g[2] for g in gpos0) >= 0) else -1,
+                         sum(g[0] for g in gpos0) / len(gpos0) if gpos0 else 0.0, idx, p))
+        info.sort(key=lambda q: (q[0], q[1]))   # parts nearest the USB end first on each side: fewer crossing wires
+        for side, avgx, idx, p in info:
+            t = PART_TYPES[p["type"]]
+            roles = t["roles"]
+            sx, sy, sz = t["size"]
+            st = lay[side]
+            if st[0] + sx > 70 and st[0] > -70.0:      # row full: start a new row further out
+                st[0], st[2], st[3] = -70.0, st[2] + st[3] + 10, 0.0
+            px = st[0] + sx / 2
+            pz = side * (W / 2 + 22 + st[2] + sz / 2)
+            st[0] += sx + 8
+            st[3] = max(st[3], sz)
+            col = t["color"]
+            self.faces += _box(px, sy / 2, pz, sx, sy, sz, col)
+            if p["type"] in ("oled",):
+                self.faces += _box(px, sy + 0.05, pz, sx - 5, 0.1, sz - 5, "#000000", bias=0.6)
+            if p["type"] == "led":
+                self.faces += _box(px, sy + 1.5, pz, 4, 3, 4, "#ff8a80", bias=0)
+            self.labels.append(((px, sy + 4, pz), p["name"], "part", idx))
+            terms = [(r, "role") for r, _ in roles] + [(r, "rail") for r in t["power"]]
+            n = len(terms)
+            sig_i = 0
+            for ti, (name, kind) in enumerate(terms):
+                tx = px + (ti - (n - 1) / 2) * min(5.0, sx / (n + 1))
+                tpos = (tx, sy * 0.5, pz - side * sz / 2)
+                self.faces += _box(tx, sy * 0.5, pz - side * (sz / 2 + 0.4), 1.4, 1.4, 0.8, "#fafafa", bias=0.5)
+                if kind == "role":
+                    g = p["pins"].get(name)
+                    if g not in gp:
+                        continue
+                    start, color = gp[g], ROLE_COLOR.get(name) or SIG_COLORS[(idx + sig_i) % len(SIG_COLORS)]
+                    sig_i += 1
+                    self.pinstate[g] = "bad" if g in problems else "used"
+                else:
+                    cands = rails[name]
+                    if not cands:
+                        continue
+                    same = [c for c in cands if (c[0][2] >= 0) == (side > 0)] or cands
+                    best = min(same, key=lambda c: abs(c[0][0] - tx) + 6 * used_rail.get((name, c[0]), 0))
+                    used_rail[(name, best[0])] = used_rail.get((name, best[0]), 0) + 1
+                    start, color = best[0], RAIL_COLOR[name]
+                lift = 10 + (ti % 3) * 4 + abs(pz - start[2]) * 0.12
+                ctrl = ((start[0] + tpos[0]) / 2, max(start[1], tpos[1]) + lift, (start[2] + tpos[2]) / 2)
+                pts = []
+                for s in range(11):
+                    u = s / 10
+                    pts.append(tuple((1 - u) ** 2 * start[a] + 2 * u * (1 - u) * ctrl[a] + u * u * tpos[a] for a in range(3)))
+                self.wires.append((pts, color))
+        for rname, i, nm, k, g, pos in self.pins:
+            state = self.pinstate.get(g) if g is not None else None
+            col = {"3v3": "#ff7043", "5v": "#ffa726", "gnd": "#9e9e9e", "rst": "#b0bec5"}.get(k, "#d4af37")
+            if state == "used":
+                col = "#00e676"
+            elif state == "bad":
+                col = "#ff1744"
+            elif g is not None and b["notes"].get(g, ("",))[0] in ("bad", "warn"):
+                col = "#ff9100" if b["notes"][g][0] == "warn" else "#8d3b3b"
+            self.faces += _box(pos[0], pos[1] - 0.2, pos[2], 1.7, 0.4, 1.7, col, bias=0.5)
+            sgn = 1 if pos[2] > 0 else -1
+            self.labels.append(((pos[0], 0.3, pos[2] + sgn * (5.0 + (i % 2) * 3.6)), nm, "pin", (rname, i, nm, k, g)))   # staggered: neighbours never overlap
+        self._recenter()
+
+    def _recenter(self):
+        """Centre the scene on the origin and remember its size, so everything always fits the window."""
+        pts = [q for _n, f, _c, _b in self.faces for q in f] + [q for w, _c in self.wires for q in w]
+        mx = (min(q[0] for q in pts) + max(q[0] for q in pts)) / 2
+        mz = (min(q[2] for q in pts) + max(q[2] for q in pts)) / 2
+        self.faces = [(n, [(x - mx, y, z - mz) for x, y, z in f], c, b) for n, f, c, b in self.faces]
+        self.wires = [([(x - mx, y, z - mz) for x, y, z in w], c) for w, c in self.wires]
+        self.labels = [((q[0] - mx, q[1], q[2] - mz), t, k, r) for q, t, k, r in self.labels]
+        self.radius = max(math.hypot(q[0] - mx, q[2] - mz) for q in pts) + 8.0
+
+
+# ============================================================================ 3D circuit window ==
+# [AK-WM] espgateway - Advik Kenjale
+_SHADE = {}
+
+
+def _shade(hexcol, k):
+    key = (hexcol, round(k, 2))
+    v = _SHADE.get(key)
+    if v is None:
+        r, g, b = int(hexcol[1:3], 16), int(hexcol[3:5], 16), int(hexcol[5:7], 16)
+        v = "#%02x%02x%02x" % (min(255, int(r * k)), min(255, int(g * k)), min(255, int(b * k)))
+        _SHADE[key] = v
+    return v
+
+
+_LIGHT = (-0.352, 0.755, -0.553)
+
+
+def render_prims(scene, yaw, pitch, w, h, zoom, pan, D=700.0):
+    """Project the scene. Returns (prims sorted far->near, labels). Pure maths: no Tk needed (used by the self-test too)."""
+    cyw, syw, cp, sp = math.cos(yaw), math.sin(yaw), math.cos(pitch), math.sin(pitch)
+    sc = min(w, h * 1.35) * 0.56 / scene.radius * zoom   # the whole scene always fits, whatever the rotation
+    cx, cy = w / 2 + pan[0], h / 2 + pan[1]
+    prims = []
+    for n, pts, col, bias in scene.faces:
+        x1 = n[0] * cyw + n[2] * syw
+        z1 = -n[0] * syw + n[2] * cyw
+        ny, nz = n[1] * cp + z1 * sp, -n[1] * sp + z1 * cp
+        tp = []
+        for (x, y, z) in pts:
+            xa, za = x * cyw + z * syw, -x * syw + z * cyw
+            tp.append((xa, y * cp + za * sp, -y * sp + za * cp))
+        m = len(tp)
+        mx, my, mz = sum(q[0] for q in tp) / m, sum(q[1] for q in tp) / m, sum(q[2] for q in tp) / m
+        if x1 * mx + ny * my + nz * (mz + D) >= 0:
+            continue  # facing away
+        k = 0.45 + 0.55 * max(0.0, x1 * _LIGHT[0] + ny * _LIGHT[1] + nz * _LIGHT[2])
+        flat = []
+        for q in tp:
+            f = D / (D + q[2])
+            flat += [cx + q[0] * f * sc, cy - q[1] * f * sc]
+        prims.append((mz - bias, 0, flat, _shade(col, k), _shade(col, k * 0.55)))
+    for pts, color in scene.wires:
+        proj = []
+        for (x, y, z) in pts:
+            xa, za = x * cyw + z * syw, -x * syw + z * cyw
+            y2, z2 = y * cp + za * sp, -y * sp + za * cp
+            f = D / (D + z2)
+            proj.append((cx + xa * f * sc, cy - y2 * f * sc, z2))
+        for i in range(len(proj) - 1):
+            a, b = proj[i], proj[i + 1]
+            prims.append(((a[2] + b[2]) / 2 - 0.3, 1, [a[0], a[1], b[0], b[1]], color, None))
+    prims.sort(key=lambda q: -q[0])
+    labels = []
+    for (x, y, z), text, kind, ref in scene.labels:
+        xa, za = x * cyw + z * syw, -x * syw + z * cyw
+        y2, z2 = y * cp + za * sp, -y * sp + za * cp
+        f = D / (D + z2)
+        labels.append((cx + xa * f * sc, cy - y2 * f * sc, text, kind, ref, z2))
+    return prims, labels, sp > 0.05
+
+
+class CircuitView(tk.Toplevel):
+    """Interactive 3D wiring view: rotate (drag), pan (right-drag / Shift-drag), zoom (wheel), double-click resets."""
+
+    def __init__(self, app):
+        super().__init__(app)
+        self.app = app
+        self.title("Circuit view (3D) - " + APP_NAME)
+        self.geometry("1200x760")
+        self.state_key = app.project or "scratch"
+        saved = (app.cfg.get("circuits") or {}).get(self.state_key, {})
+        chip = app.chip() if app.chip() != "auto" else "esp32s3"
+        self.board_key = saved.get("board") if saved.get("board") in BOARDS else default_board_for_chip(chip)
+        self.parts = saved.get("parts", [])
+        self.yaw, self.pitch, self.zoom, self.pan = -0.45, 0.95, 1.0, [0.0, 0.0]
+        self.sel, self.hits, self._last, self.scene = None, [], (0, 0), None
+        self.spin = tk.BooleanVar(value=False)
+        left = ttk.Frame(self, padding=8)
+        left.pack(side="left", fill="y")
+        ttk.Label(left, text="Board").pack(anchor="w")
+        self.board_var = tk.StringVar(value=BOARDS[self.board_key]["name"])
+        cb = ttk.Combobox(left, textvariable=self.board_var, state="readonly", width=36, values=[b["name"] for b in BOARDS.values()])
+        cb.pack(fill="x")
+        cb.bind("<<ComboboxSelected>>", self.on_board)
+        row = ttk.Frame(left)
+        row.pack(fill="x", pady=6)
+        for t, c in (("Detect from code", self.detect), ("Add part…", lambda: self.part_dialog()), ("Edit", self.edit_sel), ("Remove", self.remove_sel)):
+            ttk.Button(row, text=t, command=c).pack(side="left", padx=1)
+        self.tree = ttk.Treeview(left, columns=("t", "p"), show="headings", height=9, selectmode="browse")
+        self.tree.heading("t", text="Part")
+        self.tree.heading("p", text="Pins")
+        self.tree.column("t", width=130)
+        self.tree.column("p", width=170)
+        self.tree.pack(fill="x")
+        self.tree.bind("<<TreeviewSelect>>", self.on_sel)
+        self.tree.bind("<Double-1>", lambda e: self.edit_sel())
+        ttk.Label(left, text="Checks").pack(anchor="w", pady=(8, 0))
+        self.checks = tk.Text(left, height=10, width=44, wrap="word", bd=0, highlightthickness=1, font=("TkDefaultFont", 9))
+        self.checks.pack(fill="x")
+        self.checks.tag_configure("bad", foreground="#e53935")
+        self.checks.tag_configure("warn", foreground="#fb8c00")
+        self.checks.tag_configure("ok", foreground="#43a047")
+        row = ttk.Frame(left)
+        row.pack(fill="x", pady=6)
+        ttk.Button(row, text="Copy wiring list", command=self.copy_wiring).pack(side="left", padx=1)
+        ttk.Button(row, text="Reset view", command=self.reset_view).pack(side="left", padx=1)
+        ttk.Checkbutton(row, text="Spin", variable=self.spin).pack(side="left", padx=6)
+        self.info = ttk.Label(left, text="Hover a pin to see what it does.\nDrag = rotate · Shift/right-drag = move · wheel = zoom",
+                              wraplength=300, justify="left")
+        self.info.pack(fill="x", pady=4)
+        self.cv = tk.Canvas(self, highlightthickness=0, cursor="fleur")
+        self.cv.pack(side="right", fill="both", expand=True)
+        cv = self.cv
+        cv.bind("<ButtonPress-1>", lambda e: setattr(self, "_last", (e.x, e.y)))
+        cv.bind("<B1-Motion>", self.on_drag)
+        cv.bind("<ButtonPress-3>", lambda e: setattr(self, "_last", (e.x, e.y)))
+        cv.bind("<B3-Motion>", lambda e: self.on_drag(e, True))
+        cv.bind("<MouseWheel>", lambda e: self.on_zoom(1 if e.delta > 0 else -1))
+        cv.bind("<Button-4>", lambda e: self.on_zoom(1))
+        cv.bind("<Button-5>", lambda e: self.on_zoom(-1))
+        cv.bind("<Motion>", self.on_hover)
+        cv.bind("<Double-Button-1>", lambda e: self.reset_view())
+        cv.bind("<Configure>", lambda e: self.draw())
+        self.protocol("WM_DELETE_WINDOW", self.destroy)
+        self.rebuild()
+        if not self.parts:
+            self.detect(silent=True)
+        self.after(40, self.tick)
+
+    # ------------------------------------------------------------------ model ----
+    def rebuild(self, save=True):
+        self.scene = CircuitScene(self.board_key, self.parts)
+        self.tree.delete(*self.tree.get_children())
+        for i, p in enumerate(self.parts):
+            self.tree.insert("", "end", iid=str(i), values=(p["name"], " ".join("%s=%s" % kv for kv in p["pins"].items())))
+        self.checks.configure(state="normal")
+        self.checks.delete("1.0", "end")
+        res = check_circuit(self.board_key, self.parts)
+        if not self.parts:
+            self.checks.insert("end", "No parts yet. Press 'Detect from code' or 'Add part…'.")
+        elif not res:
+            self.checks.insert("end", "✔ No pin problems found.", "ok")
+        for sev, text, _ in res:
+            self.checks.insert("end", ("✖ " if sev == "bad" else "⚠ ") + text + "\n", sev)
+        if not BOARDS[self.board_key]["exact"]:
+            self.checks.insert("end", "\nℹ This board layout is approximate: compare with the labels printed on your board.", "warn")
+        self.checks.configure(state="disabled")
+        if save:
+            self.app.cfg.setdefault("circuits", {})[self.state_key] = dict(board=self.board_key, parts=self.parts)
+            save_cfg(self.app.cfg)
+        self.draw()
+
+    def on_board(self, _e=None):
+        self.board_key = next(k for k, b in BOARDS.items() if b["name"] == self.board_var.get())
+        self.rebuild()
+
+    def detect(self, silent=False):
+        tab = self.app.cur_tab()
+        if not tab:
+            return self.info.config(text="Open a file first, then press Detect.")
+        src = tab.get_text()
+        lang = "python" if tab.lang == "python" else "cpp"
+        found = detect_circuit(src, lang, self.board_key)
+        if not found:
+            if not silent:
+                self.info.config(text="Nothing recognised in the current file (looks for pinMode, Wire.begin, NeoPixel, DHT, Servo, Pin(...) ...).")
+            return
+        if self.parts and not silent and not messagebox.askyesno("Detect", "Replace the current parts with the %d detected from your code?" % len(found), parent=self):
+            return
+        self.parts = found
+        self.info.config(text="Detected %d part(s) from your code. Check the pins match your real wiring." % len(found))
+        self.rebuild()
+
+    def part_dialog(self, part=None):
+        d = tk.Toplevel(self)
+        d.title("Edit part" if part else "Add part")
+        d.transient(self)
+        types = list(PART_TYPES)
+        labels = [PART_TYPES[t]["label"] for t in types]
+        tvar = tk.StringVar(value=PART_TYPES[part["type"] if part else "led"]["label"])
+        nvar = tk.StringVar(value=part["name"] if part else "")
+        f = ttk.Frame(d, padding=12)
+        f.pack()
+        ttk.Label(f, text="Type").grid(row=0, column=0, sticky="w", pady=2)
+        tcb = ttk.Combobox(f, textvariable=tvar, values=labels, state="readonly", width=28)
+        tcb.grid(row=0, column=1, pady=2)
+        ttk.Label(f, text="Name").grid(row=1, column=0, sticky="w", pady=2)
+        ttk.Entry(f, textvariable=nvar, width=30).grid(row=1, column=1, pady=2)
+        rf = ttk.Frame(f)
+        rf.grid(row=2, column=0, columnspan=2, pady=6, sticky="w")
+        rvars = {}
+        gpios = [str(g) for g in board_gpios(self.board_key)]
+        b = BOARDS[self.board_key]
+        taken = {g for q in self.parts if q is not part for g in q["pins"].values()}
+
+        def free_pin(kind):
+            for g in board_gpios(self.board_key):
+                n = b["notes"].get(g)
+                if g in taken or (n and n[0] in ("bad", "warn")) or (kind in ("out", "pwm") and g in b["input_only"]):
+                    continue
+                taken.add(g)
+                return str(g)
+            return ""
+
+        def build(*_):
+            for w in rf.winfo_children():
+                w.destroy()
+            rvars.clear()
+            t = types[labels.index(tvar.get())]
+            for i, (r, kind) in enumerate(PART_TYPES[t]["roles"]):
+                ttk.Label(rf, text="%s  →  GPIO" % r).grid(row=i, column=0, sticky="w", pady=2)
+                keep = part and part["type"] == t and part["pins"].get(r) is not None
+                v = tk.StringVar(value=str(part["pins"][r]) if keep else (str(b["i2c"][0 if r == "SDA" else 1]) if kind == "bus" else free_pin(kind)))
+                ttk.Combobox(rf, textvariable=v, values=gpios, width=6, state="readonly").grid(row=i, column=1, padx=8)
+                rvars[r] = v
+        tcb.bind("<<ComboboxSelected>>", build)
+        build()
+
+        def ok():
+            t = types[labels.index(tvar.get())]
+            pins = {r: int(v.get()) for r, v in rvars.items() if v.get()}
+            name = nvar.get().strip() or PART_TYPES[t]["label"].split(" (")[0]
+            if part:
+                part.update(type=t, name=name, pins=pins)
+            else:
+                self.parts.append(dict(type=t, name=name, pins=pins))
+            d.destroy()
+            self.rebuild()
+        bar = ttk.Frame(f)
+        bar.grid(row=3, column=0, columnspan=2, pady=(8, 0))
+        ttk.Button(bar, text="OK", command=ok).pack(side="left", padx=4)
+        ttk.Button(bar, text="Cancel", command=d.destroy).pack(side="left", padx=4)
+        d.grab_set()
+
+    def cur_part(self):
+        s = self.tree.selection()
+        return self.parts[int(s[0])] if s else None
+
+    def edit_sel(self):
+        p = self.cur_part()
+        if p:
+            self.part_dialog(p)
+
+    def remove_sel(self):
+        p = self.cur_part()
+        if p:
+            self.parts.remove(p)
+            self.rebuild()
+
+    def on_sel(self, _e=None):
+        self.sel = self.tree.selection()[0] if self.tree.selection() else None
+        self.draw()
+
+    def copy_wiring(self):
+        self.clipboard_clear()
+        self.clipboard_append(wiring_text(self.board_key, self.parts))
+        self.info.config(text="✔ Wiring list copied to the clipboard.")
+
+    # ------------------------------------------------------------------ view ----
+    def reset_view(self):
+        self.yaw, self.pitch, self.zoom, self.pan = -0.45, 0.95, 1.0, [0.0, 0.0]
+        self.draw()
+
+    def on_drag(self, e, pan=False):
+        dx, dy = e.x - self._last[0], e.y - self._last[1]
+        self._last = (e.x, e.y)
+        if pan or (e.state & 1):
+            self.pan[0] += dx
+            self.pan[1] += dy
+        else:
+            self.yaw += dx * 0.01
+            self.pitch = max(-1.3, min(1.5, self.pitch + dy * 0.008))
+        self.draw()
+
+    def on_zoom(self, d):
+        self.zoom = max(0.4, min(4.0, self.zoom * (1.12 if d > 0 else 1 / 1.12)))
+        self.draw()
+
+    def tick(self):
+        if not self.winfo_exists():
+            return
+        if self.spin.get():
+            self.yaw += 0.015
+            self.draw()
+        self.after(40, self.tick)
+
+    def on_hover(self, e):
+        best, bd = None, 14 * 14
+        for x, y, ref in self.hits:
+            d = (x - e.x) ** 2 + (y - e.y) ** 2
+            if d < bd:
+                best, bd = ref, d
+        if best is None:
+            return
+        rname, i, nm, kind, g = best
+        txt = "%s pin %d: %s" % (rname, i + 1, nm if g is None else "GPIO%d" % g)
+        if g is not None:
+            note = BOARDS[self.board_key]["notes"].get(g)
+            if note:
+                txt += "\n" + note[1]
+            users = [("%s (%s)" % (p["name"], r)) for p in self.parts for r, v in p["pins"].items() if v == g]
+            if users:
+                txt += "\nUsed by: " + ", ".join(users)
+        self.info.config(text=txt)
+
+    def draw(self):
+        c = self.cv
+        w, h = c.winfo_width(), c.winfo_height()
+        if w < 60 or h < 60 or self.scene is None:
+            return
+        dark = self.app.theme == "dark"
+        c.configure(bg="#14171c" if dark else "#e9edf2")
+        c.delete("all")
+        prims, labels, top_visible = render_prims(self.scene, self.yaw, self.pitch, w, h, self.zoom, self.pan)
+        for _, kind, pts, col, edge in prims:
+            if kind == 0:
+                c.create_polygon(pts, fill=col, outline=edge)
+            else:
+                c.create_line(pts, fill=col, width=max(2, int(2.4 * self.zoom)), capstyle="round")
+        fs = max(6, int(7 * self.zoom + 0.5))
+        txt = "#cfd8dc" if dark else "#37474f"
+        self.hits = []
+        for x, y, text, kind, ref, _z in labels:
+            if kind == "pin":
+                if top_visible:
+                    c.create_text(x, y, text=text, fill=txt, font=("TkDefaultFont", fs))
+                    self.hits.append((x, y, ref))
+            else:
+                c.create_text(x, y, text=text, fill="#ffd54f" if str(ref) == self.sel else txt, font=("TkDefaultFont", fs + 2, "bold"))
+        c.create_text(10, h - 10, anchor="sw", fill=txt, font=("TkDefaultFont", 9),
+                      text="USB end ◀   ▶ antenna end     (" + BOARDS[self.board_key]["name"] + ")")
+
+
 # [AK-WM] espgateway - Error Doctor by Advik Kenjale
 PIOARDUINO_URL = "https://github.com/pioarduino/platform-espressif32/releases/download/stable/platform-espressif32.zip"
 
@@ -17529,6 +18630,9 @@ _rule("py_in_cpp", r"'(?:import|from|print)' does not name a type|expected unqua
 _rule("no_esptool", r"No module named '?esptool'?", "esptool is not installed for this Python",
       "Flashing needs the esptool package, and it is missing from the Python that runs this IDE.",
       "Open a terminal and run:  pip install esptool   (if Linux says 'externally-managed-environment': pip install --break-system-packages esptool, or sudo apt install esptool). Then try again.", 4)
+_rule("lib_unknown", r"UnknownPackageError|Could not find the package with", "Library name not found in the registry",
+      "A name in lib_deps does not exist in the PlatformIO registry (typo, or the library was renamed).",
+      "Open platformio.ini, fix the name in lib_deps, or search https://registry.platformio.org for the right one.", 3)
 _rule("port_gone", r"could not open port.*(?:FileNotFoundError|cannot find the file|No such file)|FileNotFoundError.*could not open port", "Port not found (board reset or unplugged)",
       "The selected COM/tty port no longer exists. Boards with native USB drop the port and bring it back (often with another number) whenever they reset.",
       "1. Put the board in download mode: hold BOOT, tap RESET, release BOOT.\n2. Press the refresh button (⟳) next to the port box and pick the port again - with native USB the COM number can change.\n3. Set the Chip box to your chip (e.g. ESP32-S3), not 'auto'.\n4. PlatformIO project: Run → Adapt project for the selected chip, then press Upload (F8).\n5. MicroPython only: Firmware tab → One-click install MicroPython.\nStill stuck? Try another USB cable (data cable, not charge-only) or another USB port, and close any other serial monitor.", 4)
@@ -17649,7 +18753,7 @@ class ProblemCollector:
             return []
         d = diagnose_best(ln)
         if d and d.prio >= 1 and (d.id in ("connect_fail", "empty_flash", "brownout", "guru", "stack_overflow",
-                                           "psram_missing", "partition_small", "dram_overflow", "port_busy", "port_gone", "invalid_ini", "no_venv", "no_esptool",
+                                           "psram_missing", "partition_small", "dram_overflow", "port_busy", "port_gone", "invalid_ini", "no_venv", "no_esptool", "lib_unknown",
                                            "watchdog", "baud_fail", "wrong_chip", "unknown_board", "pio_python",
                                            "no_upload_port", "undefined_ref", "mp_memory")):
             ev = self._emit("error", ln.strip()[:200], None, None, None, ln)
@@ -17666,6 +18770,8 @@ def _wm_guard():
 
 
 if __name__ == "__main__":
+    if "--selftest" in sys.argv:
+        sys.exit(selftest())
     _wm_guard()
     enable_dpi_awareness()
     App().mainloop()

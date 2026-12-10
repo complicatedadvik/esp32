@@ -17,7 +17,11 @@ A single-file desktop IDE (Python + Tkinter) for ESP32 boards. Edit, build, uplo
 - **Fast flashing:** starts at a high baud rate and automatically retries slower if the cable can't keep up
 - **Error Doctor + Problems panel:** explains common errors in plain words (missing library, wrong boot mode, brown-out, PSRAM mismatch, crash…), decodes crash backtraces
 - One-click MicroPython installer for ESP32-S3 (built in). For other chips the app opens the official download page and pre-fills the right flash offset
-- Auto-selects the likely board port (CH340/CH343/CP210x/native USB)
+- Auto-selects the likely board port (CH340/CH343/CP210x/native USB); notices plug/unplug and **reconnects by itself** when the board comes back
+- **Arduino-style sketches:** paste code and press Upload - no project folder needed. Libraries for your `#include`s are added automatically
+- **Examples** menu: Wi-Fi scanner, access point + web page, I2C scanner, chip/PSRAM info... in Arduino C++ and MicroPython
+- **3D circuit view** (🔌 Circuit button, Ctrl+E): a rotatable 3D model of your board with everything connected to it. It reads your sketch (`pinMode`, `Wire.begin`, NeoPixel, DHT, Servo, `Pin(...)`...) and draws the parts and wires, flags bad pin choices (reserved flash/PSRAM pins, strapping pins, input-only pins, double use), and can copy a wiring list. Exact pin layouts for the ESP32-S3-DevKitC-1 and ESP32 DevKit V1; other chips use an approximate generic board
+- **Self-check:** `python espgateway.py --selftest` verifies the file (embedded firmware checksum, error rules, upload logic). The firmware is verified before every flash
 
 ## Install
 ```bash
@@ -31,7 +35,10 @@ sudo usermod -aG dialout $USER              # Arch/Manjaro: group "uucp"; then l
 ```
 If the port is not found: hold **BOOT**, tap **RESET**, release **BOOT**.
 
-## Quick start
+## Quick start (Arduino users)
+1. Choose port and **Chip**, press **Connect**. 2. *File → New sketch* (or *File → Examples*), paste your code. 3. Press **Upload**. The first build downloads the toolchain once.
+
+## Quick start (details)
 1. Choose port and **Chip**, press **Connect**.
 2. MicroPython: open a `.py` file, press **F5**. C++: *File → Open project folder* (with `platformio.ini`), press **F5** (build + upload + monitor).
 3. Something fails? Open the **Problems** tab → *Explain / Fix*.

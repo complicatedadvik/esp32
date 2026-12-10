@@ -57,3 +57,11 @@ Author and owner: **Advik Kenjale**.
 - ❌ Don't remove the credit or claim it as your own original work.
 
 Full terms in `LICENSE`. MicroPython and other third-party parts keep their own licences (`THIRD_PARTY_NOTICES.md`).
+
+## Developing (source tree)
+The release is the single file `espgateway.py`. It is generated from `src/` (16 ordered fragments + the firmware in `src/firmware/`) by `tools/build.py`:
+```bash
+python tools/build.py      # regenerate espgateway.py
+python tools/check.py      # build check + pyflakes + all tests (uses xvfb-run on Linux without a display)
+```
+See `docs/ARCHITECTURE.md` and `docs/TESTING.md`. Never edit the firmware blob inside `espgateway.py`; edit `src/` and rebuild.

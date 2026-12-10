@@ -32,7 +32,7 @@ from tkinter import ttk, filedialog, messagebox, simpledialog, font as tkfont
 # ---------------------------------------------------------------- credit / watermark ----
 __author__ = "Advik Kenjale"                                   # [AK-WM]
 __copyright__ = "Copyright (c) 2026 Advik Kenjale. All rights reserved."   # [AK-WM]
-__version__ = "3.3.0"
+__version__ = "3.3.1"
 APP_NAME = "espgateway"
 CREDIT = "By Advik Kenjale"                                     # [AK-WM]
 NOTICE = "(c) 2026 Advik Kenjale. Free for non-commercial use, sharing and modification with credit. Commercial use needs written permission."  # [AK-WM]
@@ -1250,6 +1250,9 @@ class EditorTab(ttk.Frame):
         t.edit_reset()
         t.edit_modified(False)
         t.bind("<Return>", self.on_return)
+        t.bind("<<Paste>>", self.on_paste)
+        t.bind("<Control-y>", self.on_redo)   # the Edit menu says Ctrl+Y; on Linux Tk redo is Ctrl+Shift+Z
+        t.bind("<Control-Y>", self.on_redo)
         t.bind("<Tab>", self.on_tab)
         t.bind("<Shift-Tab>", self.on_untab)
         t.bind("<ISO_Left_Tab>", self.on_untab)
@@ -1352,6 +1355,40 @@ class EditorTab(ttk.Frame):
             return a, int(bl) - (1 if bc == "0" and int(bl) > a else 0)
         n = int(t.index("insert").split(".")[0])
         return n, n
+
+    def on_redo(self, e=None):
+        try:
+            self.text.edit_redo()
+        except tk.TclError:
+            pass
+        return "break"
+
+    @contextlib.contextmanager
+    def atomic(self):
+        """Everything done inside is ONE undo step (Tk would otherwise split delete+insert and Ctrl+Z would empty the file)."""
+        t = self.text
+        t.edit_separator()
+        t.configure(autoseparators=False)
+        try:
+            yield
+        finally:
+            t.configure(autoseparators=True)
+            t.edit_separator()
+
+    def on_paste(self, e=None):
+        """Paste like every editor: the selected text is replaced. (Tk on Linux inserts next to the selection instead.)"""
+        t = self.text
+        try:
+            data = t.clipboard_get()
+        except tk.TclError:
+            return "break"
+        data = data.replace("\r\n", "\n").replace("\r", "\n")
+        with self.atomic():
+            if t.tag_ranges("sel"):
+                t.delete("sel.first", "sel.last")
+            t.insert("insert", data)
+        t.see("insert")
+        return "break"
 
     def on_return(self, e):
         t = self.text
@@ -1464,10 +1501,9 @@ class EditorTab(ttk.Frame):
         del lines[a - 1:b]
         na = a - 1 + d
         lines[na:na] = blk
-        t.edit_separator()
-        t.delete("1.0", "end-1c")
-        t.insert("1.0", "\n".join(lines))
-        t.edit_separator()
+        with self.atomic():
+            t.delete("1.0", "end-1c")
+            t.insert("1.0", "\n".join(lines))
         t.mark_set("insert", "%d.0" % (na + 1))
         t.see("insert")
 
@@ -1518,10 +1554,9 @@ class EditorTab(ttk.Frame):
         if n:
             t = self.text
             line = t.index("insert")
-            t.edit_separator()
-            t.delete("1.0", "end-1c")
-            t.insert("1.0", new)
-            t.edit_separator()
+            with self.atomic():
+                t.delete("1.0", "end-1c")
+                t.insert("1.0", new)
             t.mark_set("insert", line)
         return n
 
@@ -1575,8 +1610,9 @@ class FindDialog(tk.Toplevel):
             hit = re.fullmatch(pat if self.rx.get() else re.escape(pat), cur, 0 if self.case.get() else re.I) \
                 if pat else None
             if hit:
-                tx.delete("sel.first", "sel.last")
-                tx.insert("insert", hit.expand(self.rv.get()) if self.rx.get() else self.rv.get())
+                with t.atomic():
+                    tx.delete("sel.first", "sel.last")
+                    tx.insert("insert", hit.expand(self.rv.get()) if self.rx.get() else self.rv.get())
         self.go(True)
 
     def replace_all(self):
@@ -3197,7 +3233,7 @@ class App(tk.Tk):
         self.problems, self.collectors = {}, {}
 
     def collect(self, text):
-        self.linebuf += text.replace("\r", "")
+        self.linebuf += text.replace("\r", "").replace("\ufffd", "\n")
         *lines, self.linebuf = self.linebuf.split("\n")
         self.linebuf = self.linebuf[-2000:]
         col = self.collectors.setdefault("main", ProblemCollector("run"))
@@ -18371,8 +18407,9 @@ class CircuitView(tk.Toplevel):
             pins = {r: int(v.get()) for r, v in rvars.items() if v.get()}
             name = nvar.get().strip() or PART_TYPES[t]["label"].split(" (")[0]
             if part:
+                if t != part["type"]:
+                    part.pop("pos", None)
                 part.update(type=t, name=name, pins=pins)
-                part.pop("pos", None) if t != part.get("type") else None
             else:
                 self.parts.append(dict(type=t, name=name, pins=pins))
             d.destroy()
